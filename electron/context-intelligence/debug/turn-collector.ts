@@ -63,13 +63,11 @@ export class ContextDebugTurnCollector {
 
   private trace: AnswerTrace | null = null;
   private decision: Readonly<TurnDecision> | null = null;
-  private modeName: string | undefined;
-  private modeType: 'default' | 'custom' = 'default';
   private policyVersion: string | undefined;
   private extraAllowedSourceTypes: string[] = [];
 
   private availableSources: ContextDebugTurnComplete['availableSources'] = {
-    modeAttachmentCount: 0, profileResumeCount: 0,
+    attachmentCount: 0, profileResumeCount: 0,
     profileJobDescriptionCount: 0, profileFactCount: 0,
   };
   private authorizedSources: ContextDebugSource[] = [];
@@ -103,8 +101,6 @@ export class ContextDebugTurnCollector {
   recordDecisionTrace(input: {
     trace: AnswerTrace;
     decision: Readonly<TurnDecision>;
-    modeName?: string | null;
-    modeType?: 'default' | 'custom';
     policyVersion?: string;
     extraAllowedSourceTypes?: readonly string[];
     documentSpecific?: boolean;
@@ -112,8 +108,6 @@ export class ContextDebugTurnCollector {
   }): void {
     this.trace = input.trace;
     this.decision = input.decision;
-    this.modeName = input.modeName ?? undefined;
-    if (input.modeType) this.modeType = input.modeType;
     this.policyVersion = input.policyVersion;
     this.extraAllowedSourceTypes = [...(input.extraAllowedSourceTypes ?? [])];
     this.documentSpecific = Boolean(input.documentSpecific);
@@ -274,12 +268,8 @@ export class ContextDebugTurnCollector {
         completedAt: this.completedAt.toISOString(),
         durationMs: this.completedAt.getTime() - this.startedAt.getTime(),
       },
-      mode: {
-        canonicalId: this.identity.modeId,
-        uniqueId: this.identity.modeUniqueId,
-        name: this.modeName,
-        type: this.modeType,
-        knowledgePolicy: (t?.groundingPolicy ?? d?.groundingPolicy ?? 'OPEN_KNOWLEDGE') as ContextDebugTurnComplete['mode']['knowledgePolicy'],
+      policy: {
+        knowledgePolicy: (t?.groundingPolicy ?? d?.groundingPolicy ?? 'OPEN_KNOWLEDGE') as ContextDebugTurnComplete['policy']['knowledgePolicy'],
         policyVersion: this.policyVersion,
         ...(this.extraAllowedSourceTypes.length ? { extraAllowedSourceTypes: this.extraAllowedSourceTypes } : {}),
       },

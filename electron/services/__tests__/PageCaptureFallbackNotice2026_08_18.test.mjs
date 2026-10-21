@@ -34,10 +34,10 @@ const mod = await import(
 const { describePageCaptureFallback, describeDoubleCaptureFailure, PAGE_CAPTURE_FALLBACK_CHANNEL } = mod;
 
 describe('describePageCaptureFallback', () => {
-  test('extension not connected (main.ts literal) → not-connected with pairing guidance', () => {
-    const n = describePageCaptureFallback('browser extension not connected');
+  test("main.ts's 'no-extension' literal → not-connected", () => {
+    const n = describePageCaptureFallback('no-extension');
     assert.equal(n.kind, 'not-connected');
-    assert.match(n.detail, /Pair it in Settings/i);
+    assert.match(n.detail, /not available/i);
   });
 
   test("requestDomCapture 'no-extension' → not-connected", () => {
@@ -110,18 +110,15 @@ describe('describeDoubleCaptureFailure', () => {
   test('carries the actionable hint for the underlying DOM failure', () => {
     const host = describeDoubleCaptureFailure('needs-host-permission', 'denied');
     assert.match(host.detail, /extension icon/i);
-    const pair = describeDoubleCaptureFailure('no-extension', 'denied');
-    assert.match(pair.detail, /Settings → Sync/);
   });
 });
 
 describe('remediation copy names real UI surfaces', () => {
-  test("settings path is 'Settings → Sync' (the actual tab label), not the nonexistent 'Phone Mirror' entry", () => {
+  test("copy never references the nonexistent 'Phone Mirror' settings entry", () => {
     for (const r of ['no-extension', 'timeout']) {
       const n = describePageCaptureFallback(r);
       assert.doesNotMatch(n.detail, /Phone Mirror/, r);
     }
-    assert.match(describePageCaptureFallback('no-extension').detail, /Settings → Sync → Browser Extension/);
   });
 
   test('host-permission copy is browser-agnostic (Chrome/Edge/Arc all supported)', () => {

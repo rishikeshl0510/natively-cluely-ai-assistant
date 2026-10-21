@@ -238,31 +238,25 @@ test('a fresh session (new orchestrator) DOES re-raise permissions after a prior
   );
 });
 
-test('dismissing permissions does NOT wedge other toaster stages', () => {
+test('dismissing permissions leaves the slot empty (it is the only stage left)', () => {
   const orch = raisePermissions();
   orch.markDismissed('permissions');
 
-  // Make the permissions stage genuinely resolved so it never competes again,
-  // and unblock the next stage. browser_extension requires permissions to be
-  // completed/skipped (it is — markDismissed → completeToaster set it), is
-  // supported, not connected, and needs 5 s of homepage time.
+  // permissions is now genuinely resolved (markDismissed → completeToaster),
+  // and it is the only stage in the catalog — every downstream nag stage
+  // (browser_extension, trial_promo, etc.) was removed. The slot must simply
+  // stay empty, not wedge on a stage that no longer exists.
   orch.emit({
     type: 'user-state:change',
-    patch: {
-      permsShown: true,
-      macTCCBlocked: false,
-      extensionSupported: true,
-      extensionConnected: false,
-      isV2_8_OrNewer: true,
-    },
+    patch: { permsShown: true, macTCCBlocked: false },
   });
-  mockNow += 6_000; // > browser_extension requiresHomepageDuration (5 s)
+  mockNow += 6_000;
   flushOneFrame();
 
   assert.equal(
     orch.getSnapshot().activeToasterId,
-    'browser_extension',
-    'the next stage must still be reachable — the session guard is per-stage, not global',
+    null,
+    'with no other stage declared, the slot stays empty after permissions resolves',
   );
 });
 

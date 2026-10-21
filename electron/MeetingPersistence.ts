@@ -10,7 +10,7 @@ import { buildPostCallEnhancements } from './services/post-call/PostCallWorkflow
 import { MeetingContextAssembler } from './services/meeting/MeetingContextAssembler';
 import { cleanMeetingTitle, isAnswerFragmentTitle, isAnswerShapedGeneration } from './services/meeting/MeetingSummaryV3';
 import { NOTE_CALL_TIMEOUT_MS } from './services/meeting/generateStructured';
-import type { MeetingSummaryTelemetryMeta } from './services/meeting/types';
+import { DEFAULT_MEETING_NOTE_SECTIONS, type MeetingSummaryTelemetryMeta } from './services/meeting/types';
 import { MeetingMemoryService, buildPersistedMeetingMemory } from './intelligence/MeetingMemoryService';
 import type { MeetingMemoryProvenanceTelemetry } from './intelligence/MeetingMemoryService';
 import { LongTermMemoryService } from './intelligence/memory/LongTermMemoryService';
@@ -341,21 +341,6 @@ export class MeetingPersistence {
         // background processAndSaveMeeting worker receives the calendar info.
         const metadataSnapshot = this.session.getMeetingMetadata();
 
-        // BUG-MODE-BLEEDING fix: snapshot the active mode BEFORE reset() so the
-        // background processAndSaveMeeting worker uses the correct mode's note
-        // sections even if the user switches modes before async processing completes.
-        let modeSnapshot: { id: string; name: string; templateType: string } | null = null;
-        try {
-            const { ModesManager } = require('./services/ModesManager');
-            const activeMode = ModesManager.getInstance().getActiveMode();
-            if (activeMode) {
-                modeSnapshot = { id: activeMode.id, name: activeMode.name, templateType: activeMode.templateType };
-                console.log(`[MeetingPersistence] Mode snapshot captured: "${activeMode.name}" (${activeMode.templateType})`);
-            }
-        } catch (modeErr: any) {
-            console.warn('[MeetingPersistence] Failed to capture mode snapshot:', modeErr?.message);
-        }
-
         // 2. Reset state immediately so new meeting can start or UI is clean
         this.session.reset();
 
@@ -388,7 +373,7 @@ export class MeetingPersistence {
             console.error("Failed to save placeholder", e);
         }
 
-        this.processAndSaveMeeting(snapshot, meetingId, metadataSnapshot, modeSnapshot).catch(err => {
+        this.processAndSaveMeeting(snapshot, meetingId, metadataSnapshot).catch(err => {
             console.error('[MeetingPersistence] Background processing failed:', err);
         });
 
@@ -406,9 +391,6 @@ export class MeetingPersistence {
         meetingId: string,
         // BUG-04 fix: accept metadata snapshot so calendar info is not lost after session.reset()
         metadata?: { title?: string; calendarEventId?: string; source?: 'manual' | 'calendar' } | null,
-        // BUG-MODE-BLEEDING fix: accept mode snapshot so async summary uses the mode that was
-        // active when meeting stopped, not whatever mode is active when async processing runs.
-        modeSnapshot?: { id: string; name: string; templateType: string } | null
     ): Promise<void> {
         let title = "Untitled Session";
         let summaryData: any = { actionItems: [], keyPoints: [] };
@@ -425,9 +407,7 @@ export class MeetingPersistence {
         try {
             telemetryService.track({
                 name: 'post_call_summary_started',
-                modeId: modeSnapshot?.id,
                 properties: {
-                    modeTemplateType: modeSnapshot?.templateType,
                     transcriptSegmentCount: data.transcript.length,
                     durationMs: data.durationMs,
                 },
@@ -469,7 +449,6 @@ export class MeetingPersistence {
             try {
                 telemetryService.track({
                     name: 'post_call_summary_skipped',
-                    modeId: modeSnapshot?.id,
                     properties: {
                         reason: 'NO_MEMORY_ELIGIBLE_TRANSCRIPT',
                         transcriptSegmentCount: data.transcript.length,
@@ -508,94 +487,11 @@ export class MeetingPersistence {
             // generateTitleFromSummary's doc comment. It is called once summaryData is
             // final, below, whichever pipeline (V3 or legacy V2) produced it.
 
-            // Load template note sections for the mode that was active when meeting stopped.
-            // BUG-MODE-BLEEDING fix: use the snapshotted mode, not getActiveMode() which may
-            // return a different mode if the user switched modes before async processing completed.
-            let modeNoteSections: Array<{ title: string; description: string; compiledPrompt?: string }> = [];
-            let modeContextBlock = '';
-            try {
-                const { ModesManager, TEMPLATE_NOTE_SECTIONS } = require('./services/ModesManager');
-                const modesMgr = ModesManager.getInstance();
-
-                // Use snapshot mode if available, otherwise fall back to current active mode (for recovery scenarios)
-                const targetModeId = modeSnapshot?.id ?? modesMgr.getActiveMode()?.id;
-                if (!targetModeId) {
-                    console.log('[MeetingPersistence] No mode active — using generic summary.');
-                } else {
-                    // Get the mode's templateType from snapshot or look it up
-                    const templateType = modeSnapshot?.templateType ?? modesMgr.getModes().find((m: { id: string; templateType?: string }) => m.id === targetModeId)?.templateType;
-                    const modeName = modeSnapshot?.name ?? modesMgr.getModes().find((m: { id: string; name?: string }) => m.id === targetModeId)?.name ?? 'Unknown';
-
-                    // Prefer user's customized DB sections (carry compiledPrompt); fall back to canonical template
-                    const dbSections: Array<{ title: string; description: string; compiledPrompt?: string }> = modesMgr.getNoteSections(targetModeId);
-                    modeNoteSections = dbSections.length > 0
-                        ? dbSections
-                        : (templateType ? (TEMPLATE_NOTE_SECTIONS[templateType as keyof typeof TEMPLATE_NOTE_SECTIONS] ?? []) : []);
-                    console.log(`[MeetingPersistence] Summary mode: "${modeName}" (${templateType}), sections: ${modeNoteSections.length} (${dbSections.length > 0 ? 'custom DB' : 'canonical template'})`);
-
-                    // Build the summary-safe mode context block.
-                    // Phase 6 — never inject raw reference-file bodies into post-call summary
-                    // prompts. Use ModesManager.buildSummarySafeModeContextBlock(), which keeps
-                    // the mode's customContext (trusted, low-token) and only adds retrieved
-                    // reference snippets. Honors the providerDataScopes policy:
-                    //   - `post_call_summary === false` → no mode context at all
-                    //   - `reference_files === false`   → customContext only, no retrieved snippets
-                    if (modeSnapshot) {
-                        let scopePolicy: ProviderDataScopePolicy | undefined = undefined;
-                        try {
-                            const { SettingsManager } = require('./services/SettingsManager');
-                            scopePolicy = SettingsManager.getInstance().get('providerDataScopes');
-                        } catch { /* non-fatal */ }
-                        const summaryAllowed = scopePolicy?.post_call_summary !== false;
-                        postCallSummaryAllowed = summaryAllowed;
-                        const referenceSnippetsAllowed = scopePolicy?.reference_files !== false;
-
-                        if (summaryAllowed) {
-                            const transcriptHint = data.transcript
-                                .map(segment => `${segment.speaker || 'speaker'}: ${segment.text || ''}`)
-                                .join('\n')
-                                .slice(0, 4000);
-                            modeContextBlock = modesMgr.buildSummarySafeModeContextBlock(modeSnapshot.id, {
-                                query: 'meeting summary',
-                                transcript: transcriptHint,
-                                tokenBudget: 1200,
-                                includeReferenceSnippets: referenceSnippetsAllowed,
-                            }) || '';
-                        } else {
-                            console.warn('[ScopeFallback] post_call_summary denied for cloud; routing to Ollama');
-                            modeContextBlock = '';
-                        }
-                    }
-                }
-            } catch (modeErr: any) {
-                console.warn('[MeetingPersistence] Failed to load mode sections:', modeErr?.message);
-            }
-
-            // MODE AUTO-DETECTION (Phase 10, behind meetingModeAutoDetect). Deterministic,
-            // no LLM, no provider call — safe even when post_call_summary scope is denied.
-            // NEVER switches the live mode; only records a suggestion in summary.mode.detected*.
-            let detectedMode: { templateType: string; modeId?: string; modeName?: string; confidence: number } | undefined;
-            try {
-                if (isIntelligenceFlagEnabled('meetingModeAutoDetect') && data.transcript.length > 2) {
-                    const { MeetingModeDetector } = require('./services/meeting/MeetingModeDetector');
-                    const detection = new MeetingModeDetector().detect({
-                        transcript: data.transcript,
-                        calendarTitle: metadata?.title,
-                    });
-                    if (detection.confidence > 0 && detection.templateType !== 'general') {
-                        let modeId: string | undefined;
-                        let modeName: string | undefined;
-                        try {
-                            const { ModesManager } = require('./services/ModesManager');
-                            const match = ModesManager.getInstance().getModes().find((m: { id: string; name: string; templateType: string }) => m.templateType === detection.templateType);
-                            if (match) { modeId = match.id; modeName = match.name; }
-                        } catch { /* non-fatal */ }
-                        detectedMode = { templateType: detection.templateType, modeId, modeName, confidence: detection.confidence };
-                        console.log(`[MeetingPersistence] Mode auto-detect: ${detection.templateType} (conf ${detection.confidence})`);
-                    }
-                }
-            } catch (detErr: any) {
-                console.warn('[MeetingPersistence] Mode auto-detect skipped (non-fatal):', detErr?.message);
+            // The default note sections every meeting summary fills (formerly the
+            // built-in General mode's template sections).
+            const modeNoteSections: Array<{ title: string; description?: string; compiledPrompt?: string }> = [...DEFAULT_MEETING_NOTE_SECTIONS];
+            if (!postCallSummaryAllowed) {
+                console.warn('[ScopeFallback] post_call_summary denied for cloud; routing to Ollama');
             }
 
             // Generate Structured Summary. V3 is the long-context path: it never uses a
@@ -609,20 +505,7 @@ export class MeetingPersistence {
                 const assembled = await assembler.assembleSummary({
                     transcript: data.transcript,
                     title,
-                    modeTemplateType: modeSnapshot?.templateType,
                     modeNoteSections,
-                    modeContextBlock,
-                    modeMeta: {
-                        ...(modeSnapshot?.id ? { selectedModeId: modeSnapshot.id } : {}),
-                        ...(modeSnapshot?.name ? { selectedModeName: modeSnapshot.name } : {}),
-                        ...(modeSnapshot?.templateType ? { selectedTemplateType: modeSnapshot.templateType } : {}),
-                        ...(detectedMode ? {
-                            ...(detectedMode.modeId ? { detectedModeId: detectedMode.modeId } : {}),
-                            detectedModeName: detectedMode.modeName || detectedMode.templateType,
-                            detectedConfidence: detectedMode.confidence,
-                        } : {}),
-                        summaryModeUsed: modeSnapshot?.templateType || 'general',
-                    },
                     startedAtMs: v3StartedMs,
                     startedAtIso: new Date(v3StartedMs).toISOString(),
                     // Phase 8 — LLM follow-up draft. Gated by flag; scope already enforced by
@@ -660,8 +543,7 @@ export class MeetingPersistence {
                         people: v3.people,
                         topics: v3.topics,
                         sourceQuality: v3.sourceQuality,
-                        mode: v3.mode,
-                        generation: v3.generation,
+                                        generation: v3.generation,
                         recipes: v3.recipes,
                         keyPoints: v3.tldr,
                         actionItemsTitle: 'Action Items',
@@ -711,7 +593,7 @@ STYLE: Calm, neutral, professional, skim-friendly. Short bullets, no sub-bullets
                 let groqSummaryPrompt: string;
 
                 if (modeNoteSections.length > 0) {
-                    // Mode-specific structured notes — sections as object with title keys
+                    // Structured notes — sections as object with title keys
                     const sectionList = modeNoteSections
                         .map(s => s.description?.trim()
                             ? `- "${s.title}": ${s.description}`
@@ -722,7 +604,7 @@ STYLE: Calm, neutral, professional, skim-friendly. Short bullets, no sub-bullets
                         .join(',\n');
 
                     summaryPrompt = `You are a silent meeting note-taker. Extract structured notes from the conversation transcript below.
-${modeContextBlock}
+
 ${baseRules}
 
 SECTIONS TO FILL (extract only what is present in the transcript):
@@ -736,7 +618,7 @@ Return ONLY valid JSON — no markdown fences, no comments, no extra keys. Each 
 ${sectionKeys}
   }
 }`;
-                    console.log('[MeetingPersistence] Using mode-specific prompt with sections:', modeNoteSections.map(s => s.title));
+                    console.log('[MeetingPersistence] Using sectioned prompt with sections:', modeNoteSections.map(s => s.title));
                     groqSummaryPrompt = summaryPrompt;
                 } else {
                     // Default generic notes
@@ -807,7 +689,6 @@ Return ONLY valid JSON (no markdown code blocks):
 
             const postCallEnhancements = buildPostCallEnhancements({
                 transcript: data.transcript,
-                modeTemplateType: modeSnapshot?.templateType,
                 summaryData,
             });
             summaryData = summaryData.schemaVersion === 3
@@ -838,7 +719,6 @@ Return ONLY valid JSON (no markdown code blocks):
                     const record = new MeetingMemoryService().buildMeetingRecord({
                         meetingId,
                         segments: data.transcript,
-                        mode: modeSnapshot?.templateType,
                         startedAt: data.startTime,
                         endedAt: data.startTime + data.durationMs,
                     });
@@ -937,8 +817,8 @@ Return ONLY valid JSON (no markdown code blocks):
                                 ? summaryData.overview
                                 : JSON.stringify(summaryData?.keyPoints ?? []));
                         // Per-install scope id (isolates two installs sharing one Cloud
-                        // account); mode tag scopes by meeting mode.
-                        ltm.retainMeetingSummary(meetingId, summaryText, { userId: _hm.localUserId(), meetingId }, modeSnapshot?.templateType);
+                        // account).
+                        ltm.retainMeetingSummary(meetingId, summaryText, { userId: _hm.localUserId(), meetingId });
                         _hindsightRetainQueued = true;
                         console.log('[Hindsight] queued post-meeting summary retain', { meetingId, provider: ltm.providerName });
                     }
@@ -972,7 +852,7 @@ Return ONLY valid JSON (no markdown code blocks):
                 } catch { /* attribution only */ }
                 recordAttribution({
                     answer_type: 'meeting_summary',
-                    mode: modeSnapshot?.templateType || 'meeting',
+                    mode: 'meeting',
                     surface: 'meeting',
                     meeting_memory_used: isIntelligenceFlagEnabled('meetingMemoryV2'),
                     meeting_memory_record_used: _meetingMemoryRecorded,
@@ -991,10 +871,8 @@ Return ONLY valid JSON (no markdown code blocks):
                 const enhancements = (summaryData as any) || {};
                 telemetryService.track({
                     name: 'post_call_summary_completed',
-                    modeId: modeSnapshot?.id,
                     durationMs: Date.now() - _postCallStart,
                     properties: {
-                        modeTemplateType: modeSnapshot?.templateType,
                         actionItemCount: Array.isArray(enhancements.actionItemsStructured) ? enhancements.actionItemsStructured.length : 0,
                         coachingInsightCount: Array.isArray(enhancements.coachingInsights) ? enhancements.coachingInsights.length : 0,
                         sectionsCount: Array.isArray(enhancements.sections) ? enhancements.sections.length : 0,
@@ -1047,7 +925,6 @@ Return ONLY valid JSON (no markdown code blocks):
             try {
                 telemetryService.track({
                     name: 'post_call_summary_failed',
-                    modeId: modeSnapshot?.id,
                     durationMs: Date.now() - _postCallStart,
                     properties: { errorClass: (error as Error)?.constructor?.name ?? 'Unknown' },
                 });
@@ -1109,14 +986,14 @@ Return ONLY valid JSON (no markdown code blocks):
 
     /**
      * Regenerate the V3 notes for an already-saved meeting (user-initiated, Phase 12).
-     * Re-runs the full map-reduce pipeline on the stored transcript, optionally with a
-     * different mode and with the saved speaker rename labels applied. Never blocks: the
+     * Re-runs the full map-reduce pipeline on the stored transcript with the saved
+     * speaker rename labels applied. Never blocks: the
      * caller invokes this from an IPC handler off the UI thread; it updates summary_status
      * so the UI can show progress.
      *
      * Honors providerDataScopes.post_call_summary — if denied, returns false (no cloud call).
      */
-    public async regenerateSavedMeeting(meetingId: string, opts?: { templateType?: string; tone?: 'professional' | 'warm' | 'concise' | 'friendly' }): Promise<boolean> {
+    public async regenerateSavedMeeting(meetingId: string, opts?: { tone?: 'professional' | 'warm' | 'concise' | 'friendly' }): Promise<boolean> {
         const db = DatabaseManager.getInstance();
         const details = db.getMeetingDetails(meetingId);
         if (!details || !Array.isArray(details.transcript) || details.transcript.length < 3) return false;
@@ -1133,42 +1010,7 @@ Return ONLY valid JSON (no markdown code blocks):
             return false;
         }
 
-        // Resolve the target mode (explicit override, else stored selected mode, else active).
-        let templateType = opts?.templateType;
-        let modeId: string | undefined;
-        let modeName: string | undefined;
-        let modeNoteSections: Array<{ title: string; description: string; compiledPrompt?: string }> = [];
-        let modeContextBlock = '';
-        try {
-            const { ModesManager, TEMPLATE_NOTE_SECTIONS } = require('./services/ModesManager');
-            const modesMgr = ModesManager.getInstance();
-            const storedMode = (details.detailedSummary as any)?.mode;
-            if (!templateType) templateType = storedMode?.selectedTemplateType || modesMgr.getActiveMode()?.templateType;
-            // F-503: prefer the mode this meeting actually ran under.
-            // MeetingPersistence PERSISTS selectedModeId at write time, but
-            // regeneration used to ignore it and resolve by templateType —
-            // `getModes()` is ORDER BY created_at ASC, so `find` returned the
-            // OLDEST row with that template. Every user-built custom mode is
-            // templateType 'general' and the built-in "General" is seeded
-            // first, so regenerating a meeting run under a custom mode silently
-            // used a DIFFERENT mode's note sections and then rewrote
-            // modeMeta.selectedModeId/Name with that other mode's identity.
-            const all = modesMgr.getModes() as Array<{ id: string; name: string; templateType: string }>;
-            const byId = storedMode?.selectedModeId
-                ? all.find((m) => m.id === storedMode.selectedModeId)
-                : undefined;
-            // Fall back to the legacy template lookup only when the recorded
-            // mode is gone (deleted) or was never recorded (pre-selectedModeId
-            // meetings).
-            const match = byId ?? all.find((m) => m.templateType === templateType);
-            if (!byId && storedMode?.selectedModeId) {
-                console.warn(`[MeetingPersistence] regenerate: mode ${storedMode.selectedModeId} no longer exists; falling back to the first '${templateType}' mode.`);
-            }
-            if (match) { modeId = match.id; modeName = match.name; modeNoteSections = modesMgr.getNoteSections(match.id); }
-            if (modeNoteSections.length === 0 && templateType) modeNoteSections = TEMPLATE_NOTE_SECTIONS[templateType as keyof typeof TEMPLATE_NOTE_SECTIONS] ?? [];
-        } catch (e: any) {
-            console.warn('[MeetingPersistence] regenerate mode load failed:', e?.message);
-        }
+        const modeNoteSections: Array<{ title: string; description?: string; compiledPrompt?: string }> = [...DEFAULT_MEETING_NOTE_SECTIONS];
 
         // Apply saved speaker labels so evidence/owners use renamed speakers.
         let transcript = details.transcript as TranscriptSegment[];
@@ -1191,15 +1033,7 @@ Return ONLY valid JSON (no markdown code blocks):
             const assembled = await assembler.assembleSummary({
                 transcript,
                 title: details.title,
-                modeTemplateType: templateType,
                 modeNoteSections,
-                modeContextBlock,
-                modeMeta: {
-                    ...(modeId ? { selectedModeId: modeId } : {}),
-                    ...(modeName ? { selectedModeName: modeName } : {}),
-                    ...(templateType ? { selectedTemplateType: templateType } : {}),
-                    summaryModeUsed: templateType || 'general',
-                },
                 startedAtMs: startedMs,
                 startedAtIso: new Date(startedMs).toISOString(),
                 generateFollowUpDraft: isIntelligenceFlagEnabled('followUpDraftV2'),
@@ -1276,14 +1110,12 @@ Return ONLY valid JSON (no markdown code blocks):
                     decisions: detailed.decisions || [],
                     actionItems: detailed.actionItemsV3 || detailed.actionItemsStructured || [],
                     openQuestions: detailed.openQuestions || [],
-                    // These are the new rich fields the widened generator consumes — without them,
-                    // the regenerated draft would lose every mode-specific note section (sales
-                    // objections, recruiting concerns, interview approach/complexity, etc.) and
-                    // regress to the original "doesn't understand the meeting" symptom.
+                    // These are the rich fields the widened generator consumes — without them,
+                    // the regenerated draft would lose the note sections and regress to the
+                    // original "doesn't understand the meeting" symptom.
                     risks: detailed.risks || [],
                     sections: detailed.sectionsV3 || detailed.sections || [],
                 },
-                mode: detailed.mode?.selectedTemplateType,
                 tone,
             });
             const ok = db.replaceDetailedSummary(meetingId, { ...detailed, followUpDraft: draft });
@@ -1329,7 +1161,6 @@ function buildV3DetailedSummary(v3: import('./services/meeting/types').MeetingSu
         people: v3.people,
         topics: v3.topics,
         sourceQuality: v3.sourceQuality,
-        mode: v3.mode,
         generation: v3.generation,
         recipes: v3.recipes,
         keyPoints: v3.tldr,

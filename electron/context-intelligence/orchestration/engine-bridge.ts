@@ -17,7 +17,7 @@ import { isContextIntelligenceV3Enabled } from '../contracts/flag';
 import { MAX_TURN_SCREEN_CHARS } from '../question/conversation-state';
 import { orchestrate, type AnswerRequest, type RetrievalPort } from './orchestrator';
 import { composePrompt } from '../generation/prompt-composer';
-import { resolveModePolicy, isModeId, type ModeId } from '../policies/mode-policy-registry';
+import { TURN_POLICY } from '../policies/answer-policy';
 import { recordLegacyTurn } from '../observability/legacy-trace';
 import {
   readProviderScopePolicy,
@@ -49,12 +49,7 @@ const COMPLETED_EXCHANGE_RE = /^(?:Assistant:|Previous answer)/m;
 export interface BridgeInput {
   surface: AnswerSurface;
   question: string;
-  /** Raw templateType from ModesManager; unknown ids fall back rather than throw. */
-  modeTemplateType?: string | null;
-  /** The mode's UNIQUE id (mode_<uuid>) when one exists. Keys the per-mode
-   *  Answer policy choice: two custom modes share a templateType, never an id. */
-  modeUniqueId?: string | null;
-  /** How many reference files the active mode has. Lets the composer say "no
+  /** How many attached documents the turn has. Lets the composer say "no
    *  document is attached" instead of "the document does not mention it". */
   attachedSourceCount?: number;
   /** Attached file NAMES — deterministic filename-role routing (glossary /
@@ -69,8 +64,6 @@ export interface BridgeInput {
    *  never content) — the [V3] line's answer to "which source pools existed",
    *  as distinct from `sources` = what retrieval actually accepted. */
   resolvedProfileSources?: Array<{ role: string; id: string }>;
-  /** Human-readable mode name for the [V3] observability line. */
-  modeName?: string | null;
   /** Distinguishes call sites that share an AnswerSurface (AnswerSurface has
    *  no 'clarify'/'brainstorm' members, and the engine's manual-answer path
    *  shares 'manual-chat' with the IPC surface). Appended to legacyPath and
@@ -97,7 +90,7 @@ export interface BridgeInput {
   /** Extractor confidence (0..1) when questionSource is 'transcript'. */
   questionConfidence?: number;
   /**
-   * Attachment-derived source types for custom/general modes (deep-test D10) —
+   * Attachment-derived source types (deep-test D10) —
    * computed at the call site that holds the files, via
    * attachmentSourceTypeExtensions. Additive only.
    */
@@ -190,10 +183,9 @@ export interface BridgeResult {
    * not a missing value.
    */
   evidenceBlock: string;
-  /** True when the mode authorizes no source for this question — the caller
-   *  should NOT quietly answer from model knowledge. */
+  /** True when the turn policy authorizes no source for this question — the
+   *  caller should NOT quietly answer from model knowledge. */
   unsupportedInMode: boolean;
-  modeId: ModeId;
   /**
    * The provider data scopes this prompt ACTUALLY carries, derived from the
    * source types of the evidence that survived filtering AND packing.
@@ -225,23 +217,12 @@ export async function buildV3Prompt(input: BridgeInput): Promise<BridgeResult | 
     const question = String(input.question || '').trim();
     if (!question) return null;
 
-    const raw = input.modeTemplateType ?? 'general';
-    const modeId: ModeId = isModeId(raw) ? raw : 'general';
-
-    // The user's per-mode grounding choice (§6). Read per turn — not cached on
-    // the bridge — so a change in Settings applies to the very next answer.
-    let userAnswerPolicy: import('../policies/answer-policy').AnswerPolicy | null = null;
-    try {
-      const { getStoredAnswerPolicy } = require('../policies/answer-policy-store');
-      userAnswerPolicy = getStoredAnswerPolicy(input.modeUniqueId ?? modeId);
-    } catch { /* store unavailable — mode default applies */ }
-    const policy = resolveModePolicy(modeId);
+    const policy = TURN_POLICY;
 
     const req: AnswerRequest = {
       requestId: input.requestId ?? `v3-${input.surface}-${Date.now()}`,
       requestSequence: input.requestSequence ?? 0,
       surface: input.surface,
-      modeId,
       scope: { userId: 'local', ...input.scope },
       sessionId: input.scope?.sessionId ?? 'engine',
       // Route the question to the field that matches its actual provenance so
@@ -251,7 +232,6 @@ export async function buildV3Prompt(input: BridgeInput): Promise<BridgeResult | 
         ? { transcriptQuestion: question }
         : { manualQuestion: question }),
       questionConfidence: input.questionConfidence,
-      userAnswerPolicy,
       isFollowUp: input.isFollowUp,
       hasScreenContext: input.hasScreenContext,
       // Definite value lookups ground only where documents exist (deep-test D2).
@@ -335,7 +315,7 @@ export async function buildV3Prompt(input: BridgeInput): Promise<BridgeResult | 
         // on the strength of it.
         convoHasContent = turns.length > 0;
         if (turns.length) {
-          // ENFORCE the mode's declared conversation budget, oldest dropped
+          // ENFORCE the policy's declared conversation budget, oldest dropped
           // first. The ring is already bounded by construction, but a full ring
           // of long answers is ~4k tokens — well past every mode's declared
           // conversationTokens, a field the packer never read. Honouring it
@@ -601,14 +581,10 @@ export async function buildV3Prompt(input: BridgeInput): Promise<BridgeResult | 
       console.log('[V3]', JSON.stringify(redactTracePayload({
         surface: input.surface,
         ...(input.pathTag ? { tag: input.pathTag } : {}),
-        mode: modeId,
-        modeUniqueId: input.modeUniqueId ?? null,
-        modeName: input.modeName ?? null,
         // `attachedFiles` kept for rerun-protocol parsers; the split fields are
         // the honest representation — attachedFiles alone reported the whole
         // source state as 0 while a profile résumé/JD pool existed.
         attachedFiles: input.attachedSourceCount ?? null,
-        modeAttachedFiles: input.attachedSourceCount ?? null,
         profileSources: input.profileSourceCount ?? 0,
         profileResumeSources: (input.resolvedProfileSources ?? []).filter((s) => s.role === 'profile_resume').length,
         profileJobDescriptionSources: (input.resolvedProfileSources ?? []).filter((s) => s.role === 'profile_job_description').length,
@@ -669,16 +645,12 @@ export async function buildV3Prompt(input: BridgeInput): Promise<BridgeResult | 
           turnId: `turn_${req.requestId}`,
           requestId: req.requestId,
           conversationGeneration: req.requestSequence,
-          modeId,
-          ...(input.modeUniqueId ? { modeUniqueId: input.modeUniqueId } : {}),
           surface: `${input.surface}${input.pathTag ? `:${input.pathTag}` : ''}`,
         }, { level, includeContent: getContentInclusionEnabled(level) });
 
         collector.recordDecisionTrace({
           trace: result.trace,
           decision: result.decision,
-          modeName: input.modeName,
-          modeType: raw === 'general' && (input.modeName ?? 'General') !== 'General' ? 'custom' : 'default',
           policyVersion: policy.version,
           extraAllowedSourceTypes: input.extraAllowedSourceTypes as readonly string[] | undefined,
           documentSpecific: result.decision.claimRequirements
@@ -688,7 +660,7 @@ export async function buildV3Prompt(input: BridgeInput): Promise<BridgeResult | 
         });
         const resolvedProfiles = input.resolvedProfileSources ?? [];
         collector.recordAvailableSources({
-          modeAttachmentCount: input.attachedSourceCount ?? 0,
+          attachmentCount: input.attachedSourceCount ?? 0,
           profileResumeCount: resolvedProfiles.filter((s) => s.role === 'profile_resume').length,
           profileJobDescriptionCount: resolvedProfiles.filter((s) => s.role === 'profile_job_description').length,
           profileFactCount: resolvedProfiles.filter((s) => s.role === 'profile_fact').length,
@@ -753,11 +725,10 @@ export async function buildV3Prompt(input: BridgeInput): Promise<BridgeResult | 
       evidenceCount: scopeFilter.evidence.length,
       packedDataScopes: [...packedDataScopes],
       withheldDataScopes: [...auditWithheldScopes],
-      // GROUNDED with nothing to retrieve means the mode authorizes no source
+      // GROUNDED with nothing to retrieve means the policy authorizes no source
       // for this question. Distinct from FAST, where none was needed.
       unsupportedInMode: result.decision.retrievalPlan.path !== 'FAST'
         && result.decision.retrievalPlan.shouldRetrieve === false,
-      modeId,
       ...(debugRequestId ? { debugRequestId } : {}),
     };
   } catch (e) {

@@ -44,10 +44,8 @@ export function isShadowRunEnabled(): boolean {
 
 export interface ShadowInput {
     turn: string;
-    mode: string;
     channel: string;
     history: string[];
-    modeHasReferenceFiles: boolean;
     /** What the shipped three-tier classifier actually returned for this turn. */
     legacyIntent: string;
     legacyConfidence: number;
@@ -75,16 +73,13 @@ export async function recordShadowDecision(input: ShadowInput): Promise<void> {
         const started = Date.now();
         const pred = await router.classify({
             turn: input.turn,
-            mode: input.mode,
             channel: input.channel,
             history: input.history,
-            modeHasReferenceFiles: input.modeHasReferenceFiles,
         }, { persistedFlag: true, timeoutMs: 250 });
         const elapsed = Date.now() - started;
 
         if (!pred) {
             piTelemetry.emit('router_shadow_turn', {
-                mode: input.mode,
                 surface: input.surface,
                 outcome: 'no_opinion',
                 legacy_intent: input.legacyIntent,
@@ -108,7 +103,6 @@ export async function recordShadowDecision(input: ShadowInput): Promise<void> {
         const routerWouldSilence = pred.needs_response === 'no';
 
         piTelemetry.emit('router_shadow_turn', {
-            mode: input.mode,
             surface: input.surface,
             outcome: 'compared',
 

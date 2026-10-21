@@ -54,6 +54,10 @@ import { isMidWordCut, joinTranscriptParts, looksIncomplete, normalizeForCompare
 import type { AutoAnswerThresholds } from './AutoAnswerPolicy';
 import { DEFAULT_THRESHOLDS } from './AutoAnswerPolicy';
 import type { AutoAnswerQuestion, AutoAnswerTelemetryEvent } from './AutoAnswerTypes';
+import type { JevGateResult } from './JevGate';
+
+/** Default "nothing to say" shape — used whenever Jev is absent/unconfigured, so every field reads as the explicit "fall back to the existing heuristic" null. */
+const NULL_JEV_GATE: JevGateResult = { turnState: null, continuation: null, latencyMs: 0 };
 
 /** Interviewer-side prefilter: a candidate that is nothing but acknowledgements never costs a judge call. */
 export const USER_BACKCHANNEL = /^(?:(?:yeah|yes|yep|yup|ya|mm-?hm+|mhm+|uh-?huh|ok(?:ay)?|right|sure|cool|got it|i see|nice|great|perfect|exactly|interesting|makes sense|sounds good|true|correct|wow|oh|ah|hm+|haha+|alright|of course|fair enough|no problem|totally|absolutely|definitely|indeed|good|fine)[\s,.!?-]*){1,4}$/i;
@@ -262,23 +266,28 @@ export interface SimpleAutoAnswerHost {
     isMeetingActive(): boolean;
     meetingGeneration(): number;
     engineAccepting(): boolean;
-    /**
-     * RETIRED 2026-09-03 with the user channel: the engine no longer calls
-     * either of these (nothing here cancels a stream any more — see the header)
-     * and `main.ts` still supplies both. Left on the interface so reviving the
-     * policy is a one-site change rather than a re-wiring; a reader must not
-     * take their presence for "the engine can barge in".
-     */
-    answerStreamActive?(): boolean;
     /** Hot window for judge context (finalized turns, both speakers). */
     recentTurns(): TranscriptTurn[];
     dispatch(question: AutoAnswerQuestion, options: { reuseSpeculative: boolean }): void | Promise<unknown>;
-    offer?(question: AutoAnswerQuestion): void;
-    retractOffer?(questionId: string, reason: string): void;
-    /** See answerStreamActive: retired 2026-09-03, supplied but never called. */
-    cancelAutomaticAnswer?(reason: 'user_barge_in'): boolean;
     /** The judge call (same hook as V3): raw model reply, parsed here. */
     judgeCandidate?(req: JudgeRequest): Promise<string | null>;
+    /**
+     * Fast, cheap pre-judge gate (electron/intelligence/autoAnswer/JevGate.ts,
+     * TypeSafe's Jev API, ~250-350ms measured) consulted on the COMMIT pass
+     * ONLY — never on the early pass, which must stay fully synchronous and
+     * non-blocking. AUGMENTS, never replaces: each field is used only when
+     * Jev itself is confident, and every existing heuristic (looksIncomplete,
+     * the prefix-match continuation check) remains the fallback when this
+     * hook is absent (every existing test) or returns nulls (unavailable,
+     * timed out, or not confident enough). Must never throw/reject in a way
+     * that escapes — onStoppage treats any rejection as NULL_JEV_GATE.
+     */
+    jevGate?(req: {
+        candidateText: string;
+        /** Both speakers — a turn_state/continuation judgment from the isolated utterance alone can't tell a real follow-up from nonsense. */
+        recentTurns: TranscriptTurn[];
+        lastAnsweredText: string | null;
+    }): Promise<JevGateResult>;
     /** Key the engine's speculative cache to this candidate. */
     noteCandidate?(questionId: string, candidateGeneration: number): void;
     /** What the engine currently holds speculatively, for keyed reuse. */
@@ -396,6 +405,14 @@ export class SimpleAutoAnswerEngine {
     private lastCandidateInterim = '';
     private lastCandidateInterimAt = 0;
     private candidateTimer: ClockTimer | null = null;
+    /**
+     * An in-flight (or already-resolved) Jev gate call for THIS candidate key.
+     * Kicked off on whichever pass reaches it first (usually the early pass,
+     * ~780ms before the commit pass needs it) so the commit pass's await
+     * resolves near-instantly instead of paying the full ~300ms itself.
+     * Keyed so a changed candidate never reuses a stale call's answer.
+     */
+    private pendingJevGate: { key: string; promise: Promise<JevGateResult> } | null = null;
 
     constructor(
         private readonly host: SimpleAutoAnswerHost,
@@ -541,7 +558,7 @@ export class SimpleAutoAnswerEngine {
      * stoppage. The armed timer is a live, self-clearing signal of "the
      * interviewer is actively mid-utterance right now" instead.)
      */
-    private onCandidateStoppage(): void {
+    private async onCandidateStoppage(): Promise<void> {
         if (!this.host.isEnabled() || !this.host.isMeetingActive()) return;
         const parts = this.candidateParts;
         this.candidateParts = [];
@@ -561,6 +578,41 @@ export class SimpleAutoAnswerEngine {
         if (this.lastAnsweredText && normalizeForCompare(this.lastAnsweredText) === key) return;
 
         const now = this.clock.now();
+
+        // Jev continuation check (2026-10-21, user: "the answer keeps getting
+        // reset again and again... just with pure new answers being added" —
+        // this path used to go straight to consult() with NO jevGate call at
+        // all, unlike onStoppage's interviewer-side version. Every debounced
+        // chunk of the CANDIDATE'S OWN continuous speech (a pause every
+        // CANDIDATE_STABILITY_MS) was therefore judged as a brand-new,
+        // disconnected question and fired its own complete fresh answer,
+        // visibly replacing whatever was already on screen every ~1-2s while
+        // the user was simply still talking through one explanation. Same
+        // one-source-of-truth rule as onStoppage: Jev's continuation verdict
+        // wins when confident and recent (CONTINUATION_MAX_GAP_MS); a prefix
+        // match is the fallback for when Jev is unconfigured/unavailable.
+        const jevPromise = this.getJevGatePromise(candidate, key);
+        let jev: JevGateResult = NULL_JEV_GATE;
+        if (jevPromise) {
+            jev = await jevPromise;
+            _atrace(`${key.slice(0, 24)} candidate jev gate (${jev.latencyMs}ms): turnState=${jev.turnState} continuation=${jev.continuation}`);
+        }
+        if (jev.turnState === 'not_answerable') {
+            this.emit({ name: 'auto_answer_ignored', skipReason: 'backchannel', candidateWordCount: candidate.split(/\s+/).filter(Boolean).length });
+            return;
+        }
+        let continuationOf: string | null = null;
+        const withinContinuationWindow = Boolean(this.lastAnsweredQuestionId && this.lastAnsweredText
+            && now - this.lastAnsweredAt <= CONTINUATION_MAX_GAP_MS);
+        if (withinContinuationWindow && jev.continuation !== null) {
+            continuationOf = jev.continuation === 'continuation' ? this.lastAnsweredQuestionId : null;
+        } else if (withinContinuationWindow) {
+            const priorKey = normalizeForCompare(this.lastAnsweredText as string);
+            if (priorKey.length > 0 && key.length > priorKey.length && key.startsWith(priorKey)) {
+                continuationOf = this.lastAnsweredQuestionId;
+            }
+        }
+
         const id = `${this.host.meetingGeneration()}-c${++this.sequence}`;
         this.emit({
             name: 'auto_answer_candidate', questionId: id,
@@ -572,18 +624,43 @@ export class SimpleAutoAnswerEngine {
         _atrace(`${id} candidate-uncertainty fired — sending to judge`);
         this.host.noteCandidate?.(id, this.sequence);
         this.maybePrefetch(id, candidate, now);
-        void this.consult(id, candidate, now, false, 'candidate');
+        void this.consult(id, candidate, now, false, 'candidate', continuationOf);
     }
 
     // ── the stoppage ──────────────────────────────────────────────────────
 
     private arm(ms: number): void {
         this.disarm();
-        this.timer = this.clock.setTimeout(() => { this.timer = null; this.onStoppage(false); }, ms);
+        this.timer = this.clock.setTimeout(() => { this.timer = null; void this.onStoppage(false); }, ms);
         // The early ASK rides the same re-arm, so continuing speech pushes it
         // out exactly as it pushes out the commit.
         const early = Math.min(EARLY_JUDGE_MS, ms);
-        this.earlyTimer = this.clock.setTimeout(() => { this.earlyTimer = null; this.onStoppage(true); }, early);
+        this.earlyTimer = this.clock.setTimeout(() => { this.earlyTimer = null; void this.onStoppage(true); }, early);
+    }
+
+    /**
+     * Start (or reuse) the Jev gate call for this exact candidate key.
+     * Fire-and-forget by design — the EARLY pass calls this but never
+     * awaits it, so it never blocks the early pass's own synchronous path.
+     * By the time the COMMIT pass reaches the same key ~780ms later
+     * (STABILITY_MS - EARLY_JUDGE_MS), this is usually already resolved.
+     * Returns null (not a pending promise) whenever `host.jevGate` is
+     * absent — the ONLY signal onStoppage uses to decide whether to await
+     * anything at all, which is what keeps it synchronous for every
+     * existing test and for production until this is wired up.
+     */
+    private getJevGatePromise(candidate: string, key: string): Promise<JevGateResult> | null {
+        if (!this.host.jevGate) return null;
+        if (this.pendingJevGate?.key === key) return this.pendingJevGate.promise;
+        let promise: Promise<JevGateResult>;
+        try {
+            promise = this.host.jevGate({ candidateText: candidate, recentTurns: this.host.recentTurns(), lastAnsweredText: this.lastAnsweredText })
+                .catch((): JevGateResult => NULL_JEV_GATE);
+        } catch {
+            promise = Promise.resolve(NULL_JEV_GATE);
+        }
+        this.pendingJevGate = { key, promise };
+        return promise;
     }
 
     private disarm(): void {
@@ -591,7 +668,7 @@ export class SimpleAutoAnswerEngine {
         if (this.earlyTimer !== null) { this.clock.clearTimeout(this.earlyTimer); this.earlyTimer = null; }
     }
 
-    private onStoppage(early: boolean): void {
+    private async onStoppage(early: boolean): Promise<void> {
         if (!this.host.isEnabled() || !this.host.isMeetingActive()) return;
         const now = this.clock.now();
         this.pending = this.pending.filter(p => now - p.at <= PENDING_MAX_AGE_MS);
@@ -639,50 +716,84 @@ export class SimpleAutoAnswerEngine {
             return;
         }
 
-        // Zero-cost prefilter — the ONLY heuristics left in the hot path.
         if (key === this.lastJudgedKey) return;                     // verdict already stands
-        // A short candidate waits for more speech unless it already looks
-        // like a question: a literal '?' (always positive evidence) or an
-        // interrogative lead (which needs no punctuation, per the
-        // punctuationProvenance absence-is-NEUTRAL contract).
-        const tooShort = words < MIN_NEW_WORDS && !candidate.includes('?') && !FALLBACK_INTERROGATIVE.test(candidate);
-        if (tooShort) {
-            this.emit({ name: 'auto_answer_ignored', skipReason: 'incomplete', candidateWordCount: words });
-            return;
-        }
-        if (USER_BACKCHANNEL.test(candidate)) {
-            this.emit({ name: 'auto_answer_ignored', skipReason: 'backchannel', candidateWordCount: words });
-            return;
-        }
         if (this.lastAnsweredText && normalizeForCompare(this.lastAnsweredText) === key) {
             this.emit({ name: 'auto_answer_ignored', skipReason: 'duplicate' });
             return;
         }
+
+        // Jev gate (electron/intelligence/autoAnswer/JevGate.ts): started on
+        // whichever pass reaches this point first, AWAITED on the commit pass
+        // only. `early` never awaits — it stays fully synchronous exactly as
+        // before, it just kicks the call off in the background so the commit
+        // pass ~780ms later finds it already resolved. When `host.jevGate` is
+        // absent (every existing test, and production until a key is
+        // configured) `jevPromise` is null and this `if` is false, so NO
+        // await is ever reached on EITHER pass — behavior is byte-for-byte
+        // the old heuristics-only path.
+        const jevPromise = this.getJevGatePromise(candidate, key);
+        let jev: JevGateResult = NULL_JEV_GATE;
+        if (!early && jevPromise) {
+            jev = await jevPromise;
+            _atrace(`jev gate (${jev.latencyMs}ms): turnState=${jev.turnState} continuation=${jev.continuation}`);
+        }
+
+        // Jev's turn_state REPLACES the old tooShort/USER_BACKCHANNEL regex
+        // pair when it has an opinion — one source of truth instead of two
+        // parallel heuristics that could disagree (user, 2026-10-21: "one
+        // flag", "remove that entire thread"). The regexes are the fallback
+        // ONLY for when Jev is unconfigured/unavailable/unsure (`turnState
+        // === null`) — never run alongside a confident Jev verdict.
+        if (jev.turnState === 'not_answerable') {
+            this.emit({ name: 'auto_answer_ignored', skipReason: 'backchannel', candidateWordCount: words });
+            return;
+        }
+        if (jev.turnState === null) {
+            // A short candidate waits for more speech unless it already looks
+            // like a question: a literal '?' (always positive evidence) or an
+            // interrogative lead (which needs no punctuation, per the
+            // punctuationProvenance absence-is-NEUTRAL contract).
+            const tooShort = words < MIN_NEW_WORDS && !candidate.includes('?') && !FALLBACK_INTERROGATIVE.test(candidate);
+            if (tooShort) {
+                this.emit({ name: 'auto_answer_ignored', skipReason: 'incomplete', candidateWordCount: words });
+                return;
+            }
+            if (USER_BACKCHANNEL.test(candidate)) {
+                this.emit({ name: 'auto_answer_ignored', skipReason: 'backchannel', candidateWordCount: words });
+                return;
+            }
+        }
+
         // Continuation of the last answered question: the interviewer was
         // still completing an utterance an earlier commit already answered
         // (early/premature commit, or they simply kept elaborating), rather
-        // than asking something new. A PROPER prefix match — the prior
-        // answered text plus genuinely more words — within
-        // CONTINUATION_MAX_GAP_MS of that delivery. `lastJudgedKey` is NOT
-        // used for this check (it tracks the last JUDGED key, which
-        // `applicableHeld`/dedup above already handle); this compares against
-        // what was actually DELIVERED, which is the thing on screen.
+        // than asking something new. Jev is the PRIMARY signal when
+        // confident — unlike the prefix-match fallback, it catches a
+        // continuation that is not a literal textual prefix (STT
+        // re-transcription drift, a rephrased elaboration). Still bounded by
+        // CONTINUATION_MAX_GAP_MS either way, so a confident Jev call long
+        // after the gap never glues two unrelated questions together.
         let continuationOf: string | null = null;
-        if (this.lastAnsweredQuestionId && this.lastAnsweredText
-            && now - this.lastAnsweredAt <= CONTINUATION_MAX_GAP_MS) {
-            const priorKey = normalizeForCompare(this.lastAnsweredText);
+        const withinContinuationWindow = Boolean(this.lastAnsweredQuestionId && this.lastAnsweredText
+            && now - this.lastAnsweredAt <= CONTINUATION_MAX_GAP_MS);
+        if (withinContinuationWindow && jev.continuation !== null) {
+            continuationOf = jev.continuation === 'continuation' ? this.lastAnsweredQuestionId : null;
+        } else if (withinContinuationWindow) {
+            const priorKey = normalizeForCompare(this.lastAnsweredText as string);
             if (priorKey.length > 0 && key.length > priorKey.length && key.startsWith(priorKey)) {
                 continuationOf = this.lastAnsweredQuestionId;
             }
         }
-        // Commit-only: a candidate that still trails off mid-sentence gets ONE
-        // extra window rather than being judged and answered as-is — see
-        // INCOMPLETE_EXTRA_WAIT_MS. `early` never commits, so it's exempt (an
-        // early ask on partial text is harmless speculation). Keyed so a
-        // candidate that genuinely never finishes still resolves eventually
-        // instead of waiting forever.
-        if (!early && key !== this.incompleteExtendedKey && looksIncomplete(candidate)) {
-            this.incompleteExtendedKey = key;
+        // Same one-source-of-truth rule as turn_state above: Jev's verdict
+        // wins when confident, looksIncomplete() is consulted only when Jev
+        // has no opinion. `incompleteExtendedKey`'s one-shot bound exists to
+        // cap a GUESS (the regex) so a candidate that never finishes still
+        // resolves eventually — only meaningful for a guess, so it only
+        // applies when the regex is the one that actually decided this.
+        const incomplete = jev.turnState !== null ? jev.turnState === 'incomplete_question' : looksIncomplete(candidate);
+        const fromGuess = jev.turnState === null;
+        if (!early && incomplete && (!fromGuess || key !== this.incompleteExtendedKey)) {
+            if (fromGuess) this.incompleteExtendedKey = key;
             this.emit({ name: 'auto_answer_ignored', skipReason: 'incomplete', candidateWordCount: words });
             this.arm(INCOMPLETE_EXTRA_WAIT_MS);
             return;
@@ -1061,6 +1172,7 @@ export class SimpleAutoAnswerEngine {
         this.candidateParts = [];
         this.lastCandidateInterim = '';
         this.lastCandidateInterimAt = 0;
+        this.pendingJevGate = null;
         this.bumpJudgeSeq('meeting_reset');
         this.sequence = 0;
     }

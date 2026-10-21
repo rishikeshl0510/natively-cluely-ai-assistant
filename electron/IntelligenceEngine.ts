@@ -12,7 +12,7 @@ import {
     prepareTranscriptForWhatToAnswer, buildTemporalContext,
     AssistantResponse as LLMAssistantResponse, classifyIntent, hasQuestionSignal, planNextAssistantAction, PlannerDecision,
     extractLatestQuestion, toCandidateFraming, planAnswer, validateAnswerStructure, isCompleteShortAnswer, detectExplicitCodingContract, detectAndExtractScaffoldMisfire, hasUnrecoveredScaffoldContamination, isScaffoldRegenerationEligible, isCodingAnswerType, isJdFactualLookupNotNegotiationAdvice, resolveFollowUp, resolveFollowUpOrClarify,
-    isLiveSessionMemoryEnabled, resolveLiveFollowup, toMemoryMode, toSurface, effectiveMemoryMode,
+    isLiveSessionMemoryEnabled, resolveLiveFollowup, toSurface, effectiveMemoryMode,
     resolveLiveSessionMemoryConfig, piTelemetry, ageBucket,
     buildContextRoute, summarizeContextRoute, shouldThrottleTrigger,
     validateProfileOutput, validateProfileEvidence, buildProfileRepairInstruction, sanitizeCandidateAnswer, CANDIDATE_VOICE_ANSWER_TYPES,
@@ -34,13 +34,11 @@ import {
     type DocumentQuestionShape,
 } from './llm/documentGroundedPrompt';
 import { HARD_SYSTEM_PROMPT } from './llm/prompts';
-import type { ActiveModeInfo } from './llm/modeProfiles';
 import type { WhatToAnswerRequestSnapshot } from './llm/whatToAnswerRequestSnapshot';
 import { resolveCanonicalTurn } from './llm/resolveCanonicalTurn';
 import { performanceHooks, applyAdaptiveTtft, secondaryStreamObserver, slowWorkloadAdvice } from './llm/performance/wiring';
 import { estimateTokens } from './llm/modelCapabilities';
 import { mintTurnId } from './llm/turnIdentity';
-import { deriveRetrievalQuery } from './llm/retrievalQueryPolicy';
 import { buildGracefulRetry } from './llm/manualProfileIntelligence';
 import { providerFailureUserMessage } from './llm/providerErrorClassifier';
 import { CodingStreamGate } from './llm/codingStreamGate';
@@ -477,8 +475,6 @@ export class IntelligenceEngine extends EventEmitter {
             require('./context-intelligence/question/conversation-state-store');
         return resolveConversationSessionId(meetingId ?? meetingMarker, meetingMarker);
     }
-    private currentDynamicActionModeId: string | null = null;
-    private currentDynamicActionTemplateType: string | null = null;
     // Latency trace for the most recent live request (manual/WTA). Exposed via
     // getLastTraceSnapshot() so evals/debug-metadata can read stage timings
     // without parsing the telemetry JSONL.
@@ -875,16 +871,14 @@ export class IntelligenceEngine extends EventEmitter {
     // Phase 3 dynamic actions — public API ===========================================================
 
     /**
-     * Bind the engine to the active meeting/mode. Called by IntelligenceManager
-     * at meeting start and on every mode switch. Re-binding clears the per-session
-     * action store (see ModeBleeding tests) so old-mode candidates do not leak.
+     * Bind the engine to the active meeting. Called by IntelligenceManager at
+     * meeting start. Re-binding to a new session clears the per-session action
+     * store so a previous meeting's candidates do not leak.
      */
     setDynamicActionContext(params: {
         sessionId: string;
-        modeId: string;
-        modeTemplateType: string;
     }): void {
-        const { sessionId, modeId, modeTemplateType } = params;
+        const { sessionId } = params;
         if (!this.dynamicActionEngine) {
             this.dynamicActionEngine = new DynamicActionEngine();
         }
@@ -893,14 +887,10 @@ export class IntelligenceEngine extends EventEmitter {
             this.dynamicActionEngine = new DynamicActionEngine();
         }
         this.currentSessionId = sessionId;
-        this.currentDynamicActionModeId = modeId;
-        this.currentDynamicActionTemplateType = modeTemplateType;
     }
 
     clearDynamicActionContext(): void {
         this.currentSessionId = null;
-        this.currentDynamicActionModeId = null;
-        this.currentDynamicActionTemplateType = null;
         this.dynamicActionEngine = null;
     }
 
@@ -931,8 +921,7 @@ export class IntelligenceEngine extends EventEmitter {
     }
 
     private detectAndEmitDynamicActions(segment: TranscriptSegment): void {
-        if (!this.dynamicActionEngine || !this.currentSessionId
-            || !this.currentDynamicActionModeId || !this.currentDynamicActionTemplateType) {
+        if (!this.dynamicActionEngine || !this.currentSessionId) {
             return;
         }
         const text = (segment.text || '').trim();
@@ -941,8 +930,6 @@ export class IntelligenceEngine extends EventEmitter {
         const newActions = this.dynamicActionEngine.detectActions({
             transcript: text,
             speaker: segment.speaker,
-            modeTemplateType: this.currentDynamicActionTemplateType,
-            modeId: this.currentDynamicActionModeId,
             sessionId: this.currentSessionId,
         });
 
@@ -1190,7 +1177,7 @@ export class IntelligenceEngine extends EventEmitter {
      * trigger cooldown. Callers gate on how likely the candidate is to be an
      * ask, so a whole meeting of exposition does not each start a generation.
      */
-    prefetchAutoAnswer(questionId: string, text: string): void {
+    prefetchAutoAnswer(questionId: string, text: string, activeSkill?: { id: string; name: string; promptBlock: string }): void {
         if (this.activeMode !== 'idle' && this.activeMode !== 'assist') {
             console.log(`[IntelligenceEngine] Auto Answer prefetch skipped: engine busy (activeMode=${this.activeMode})`, { questionId });
             return;
@@ -1226,7 +1213,7 @@ export class IntelligenceEngine extends EventEmitter {
         this.currentAutoCandidateId = questionId;
         this.speculativeQuestionId = questionId;
         console.log(`[IntelligenceEngine] Auto Answer prefetch fired while the judge decides`, { questionId, length: trimmed.length });
-        this.runWhatShouldISay(trimmed, 0.9, undefined, { speculative: true })
+        this.runWhatShouldISay(trimmed, 0.9, undefined, { speculative: true, activeSkill })
             .catch(err => console.error('[IntelligenceEngine] Auto Answer prefetch error:', err));
     }
 
@@ -1856,60 +1843,12 @@ export class IntelligenceEngine extends EventEmitter {
         });
         this.lastTrace = trace;
 
-        // ── REQUEST SNAPSHOT (audit findings #6 + #3 + #9) ─────────────────
-        // Capture the active mode ONCE here, at t0, before any `await` boundary.
-        // Every downstream stage reads the snapshot instead of re-querying the live
-        // ModesManager singleton — so a `modes:set-active` IPC that lands while
-        // this request is parked at an await can no longer split one answer across
-        // two modes (mismatched contract vs. prompt). generationId is stamped onto
-        // every live token (#3) so the renderer can drop stale-generation batches.
-        const snapshotModeInfo = this.getActiveModeInfo();
-        const documentGroundedCustomModeActive = snapshotModeInfo?.documentGroundedCustomModeActive === true;
-        // Defect C split (2026-08-01): STRICT knowledge suppression vs broad
-        // source isolation. Strictness consumers below (skip-legacy-retrieval,
-        // forceDocumentGrounding, the generic-knowledge bypass gate, and the
-        // doc-grounded govern site) read THIS; isolation consumers keep the
-        // broad flag. WTA was never migrated when manual chat was
-        // (LLMHelper:5448) — the root asymmetry behind the 2026-08-11 reports.
-        const strictDocumentGroundedActive = (snapshotModeInfo as any)?.strictDocumentGroundedActive === true;
-        // Review follow-up R1 (2026-08-12): the strict-only migration
-        // over-corrected for modes that HAVE files. A template-seeded mode
-        // (origin default_new_mode => strict=false even with files) that a
-        // user uploaded a document into was losing forced doc retrieval AND
-        // the post-stream zero-fabrication validator, while manual chat kept
-        // both via its broad-flag gate (ipcHandlers ~4056). Enforcement is
-        // honest exactly when the bounded universe EXISTS: an explicit strict
-        // contract, or any doc-grounded mode with at least one real file —
-        // the same line packGovernsGeneration draws.
-        const docGroundedEnforcementActive = strictDocumentGroundedActive
-            || (snapshotModeInfo?.documentGroundedCustomModeActive === true
-                && Boolean((snapshotModeInfo as any)?.hasReferenceFiles));
-        const snapshotModeId = this.getActiveModeId();
-        // The narrow ActiveModeInfo snapshot is enough for planning, but a
-        // multi-family typed reference pack also needs the full mode row and its
-        // reference files. Capture both at the same t0 boundary: a later mode
-        // edit/switch/deletion must not change what the request considers source
-        // evidence. The mode resolver uses its exact persisted id (not the
-        // template-type marker above), and never falls forward to the live mode.
-        const snapshotModesManager = (() => {
-            try {
-                const { ModesManager } = require('./services/ModesManager') as typeof import('./services/ModesManager');
-                return ModesManager.getInstance();
-            } catch { return null; }
-        })();
-        const snapshotMode = snapshotModesManager && snapshotModeInfo?.id
-            ? snapshotModesManager.getModeSnapshot(snapshotModeInfo.id)
-            : null;
-        const snapshotReferenceFiles = snapshotMode && snapshotModesManager
-            ? Object.freeze(snapshotModesManager.getReferenceFiles(snapshotMode.id)
-                .map((file) => Object.freeze({ ...file })))
-            : Object.freeze([]);
-        // Source availability is part of the same request snapshot as the mode. The
-        // canonical-turn observe seam below must not see a resume/JD load or mode
-        // edit that races in after a pre-stream await and turn one answer into a
-        // mixture of two source universes. Existing legacy adapters remain
-        // behavior-preserving for this slice; the frozen snapshot is their measured
-        // migration target.
+        // ── REQUEST SNAPSHOT (audit findings #3 + #9) ──────────────────────
+        // Source availability is captured ONCE here, at t0, before any `await`
+        // boundary, so a resume/JD load that races in after a pre-stream await
+        // cannot turn one answer into a mixture of two source universes.
+        // generationId is stamped onto every live token (#3) so the renderer can
+        // drop stale-generation batches.
         const snapshotKnowledge = this.llmHelper.getKnowledgeOrchestrator?.();
         // Keep the same loaded structured-data objects that informed source
         // availability. The canonical evidence coordinator uses these snapshots,
@@ -1917,37 +1856,12 @@ export class IntelligenceEngine extends EventEmitter {
         const snapshotProfileFacts = (snapshotKnowledge as any)?.activeResume?.structured_data ?? null;
         const snapshotJobDescriptionFacts = (snapshotKnowledge as any)?.activeJD?.structured_data ?? null;
         const snapshotSourceAvailability = Object.freeze({
-            hasReferenceFiles: Boolean((snapshotModeInfo as any)?.hasReferenceFiles),
+            hasReferenceFiles: false,
             hasProfileFacts: Boolean(snapshotProfileFacts),
             hasJobDescription: Boolean(snapshotJobDescriptionFacts),
             hasLiveTranscript: true,
             hasMeetingRag: false,
         });
-        const rawSnapshotSourceContract = (snapshotModeInfo as any)?.sourceContract;
-        const snapshotSourceContract = rawSnapshotSourceContract
-            ? Object.freeze({
-                defaultOwner: rawSnapshotSourceContract.defaultOwner,
-                allowedExplicitSwitches: Object.freeze([
-                    ...(rawSnapshotSourceContract.allowedExplicitSwitches ?? []),
-                ]),
-                sourceAuthority: rawSnapshotSourceContract.sourceAuthority,
-                groundingProfile: rawSnapshotSourceContract.groundingProfile
-                    ? Object.freeze({ ...rawSnapshotSourceContract.groundingProfile })
-                    : undefined,
-                // F-501: read the template from the MODE, not the contract.
-                // ModeSourceContract has no `templateType` field at all (only
-                // `seededForTemplateType`), so this always resolved to
-                // undefined and TurnPlanner's `sourceContract?.templateType
-                // === 'seminar'` check could never be true — leaving Seminar
-                // Mode's entire strictness contract (evidence required + the
-                // "Not in your reference files" preamble) unreachable. The real
-                // value is one object away, on the mode info this contract was
-                // snapshotted from. Falls back to the contract field so a
-                // future contract that DOES carry one still wins nothing less.
-                templateType: (snapshotModeInfo as any)?.templateType
-                    ?? rawSnapshotSourceContract.templateType,
-            })
-            : null;
         const meetingMarker = this.currentSessionId
             ?? (this.session.getMeetingMetadata?.()?.calendarEventId)
             ?? undefined;
@@ -1956,10 +1870,8 @@ export class IntelligenceEngine extends EventEmitter {
             sessionId: this.currentSessionId ?? undefined,
             meetingId: meetingMarker,
             surface: 'what_to_answer',
-            modeId: snapshotModeId,
         }).lifecycle('created', {
             surface: 'what_to_answer',
-            modeId: snapshotModeId ?? 'none',
         });
         const recordWtaCancellation = () => {
             try {
@@ -2218,7 +2130,6 @@ export class IntelligenceEngine extends EventEmitter {
                         killSwitch: lsmConfig.killSwitch,
                     });
                     if (lsmConfig.enabled) {
-                        const modeId = snapshotModeId;
                         // CRITICAL (code-review 2026-06-07c): SessionMemory's half-life
                         // decay is defined in SECONDS, but SessionTracker timestamps are
                         // wall-clock MILLISECONDS — feeding ms would collapse a 1-hour
@@ -2238,26 +2149,22 @@ export class IntelligenceEngine extends EventEmitter {
                             role: item.role, text: item.text, t: Math.floor(item.timestamp / 1000),
                         }));
                         const latestTurnSec = Math.floor((transcriptTurns[transcriptTurns.length - 1]?.timestamp ?? Date.now()) / 1000);
-                        // The EFFECTIVE memory mode is derived from the QUESTION's intent,
-                        // not just the ambient ModesManager mode (code-review 2026-06-07c
-                        // HIGH): a coding/SQL/technical question inside a technical-
-                        // interview session must use the restrictive `coding` boundary so
-                        // the interview project is NOT recalled into a coding answer; a
-                        // comp question uses `negotiation`. ModeTemplateType can't express
-                        // these, so plan the question to get its answer type first.
+                        // The memory boundary is derived from the QUESTION's intent
+                        // (code-review 2026-06-07c HIGH): a coding/SQL/technical question
+                        // must use the restrictive `coding` boundary so the interview
+                        // project is NOT recalled into a coding answer; a comp question
+                        // uses `negotiation`. Plan the question to get its answer type.
                         const intentType = planAnswer({
                             question: extractedQuestion.latestQuestion,
                             source: 'what_to_answer',
                             speakerPerspective: 'interviewer',
-                            // Snapshot read (#6): same mode the main answer plan uses.
-                            activeMode: snapshotModeInfo,
                         }).answerType;
                         fr = resolveLiveFollowup({
                             turns: memWindowTurns,
                             latestQuestion: extractedQuestion.latestQuestion,
                             now: latestTurnSec,
-                            mode: effectiveMemoryMode(modeId, intentType),
-                            surface: toSurface(modeId, true),
+                            mode: effectiveMemoryMode(intentType),
+                            surface: toSurface(true),
                         }) as any;
                     } else {
                         fr = resolveFollowUpOrClarify({
@@ -2335,7 +2242,6 @@ export class IntelligenceEngine extends EventEmitter {
                                     question: extractedQuestion.latestQuestion,
                                     source: 'what_to_answer',
                                     speakerPerspective: 'interviewer',
-                                    activeMode: snapshotModeInfo,
                                 }).answerType === 'negotiation_answer';
                             } catch { /* default: not negotiation → comp stays gated */ }
                             const recall = recallLongRangeContext(
@@ -2436,14 +2342,10 @@ export class IntelligenceEngine extends EventEmitter {
             //   F7 — the long-range recall block is prepended to
             //        preparedTranscript in the resolution block above; kicking
             //        retrieval before it captured the pre-recall window.
-            // Mode retrieval is a PROMISE handed to WhatToAnswerLLM, which
-            // still applies its own budget race + reference_files scope/route
-            // gates — a forbidden layer discards the prefetched result, so the
-            // leak surface is unchanged. .catch() inline: the promises float
-            // unawaited through the grounding blocks below — a rejection there
-            // would be an unhandled rejection. The intent fallback mirrors the
-            // classifier's own Tier-3 default.
-            const wtaResolvedQuestionForKicks = question || extractedQuestion.latestQuestion || lastInterviewerTurn;
+            // .catch() inline: the promise floats unawaited through the
+            // grounding blocks below — a rejection there would be an unhandled
+            // rejection. The intent fallback mirrors the classifier's own
+            // Tier-3 default.
             const intentPromise = classifyIntent(
                 question || extractedQuestion.latestQuestion || lastInterviewerTurn,
                 preparedTranscript,
@@ -2451,67 +2353,6 @@ export class IntelligenceEngine extends EventEmitter {
             ).catch((): { intent: 'general'; confidence: number } => (
                 { intent: 'general', confidence: 0.4 }
             ));
-            // Retrieval-query provenance (HDFC leak, 2026-08-18): the prefetch
-            // query must be USER-originated — question, then non-assistant
-            // transcript lines, then captured screen text. The old blob
-            // fallback (`|| preparedTranscript`) fed the assistant's own
-            // previous answer back as the query on blind turns; a disallowed
-            // decision skips the prefetch entirely (mirrors WhatToAnswerLLM's
-            // inline gate on the same policy).
-            const wtaPrefetchDecision = deriveRetrievalQuery({
-                extractedQuestion: wtaResolvedQuestionForKicks,
-                transcriptWindow: preparedTranscript,
-                capturedScreenText: [options?.domContext, options?.screenContext?.ocrText]
-                    .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-                    .join('\n\n'),
-            });
-            const wtaPrefetchQuery = wtaPrefetchDecision.query;
-            // Provisional answerType for retrieval scoping (ModesManager uses
-            // it to scope customContext). planAnswer here is the cheap regex
-            // pass without intentResult — the canonical plan below may refine
-            // the type, but a provisional scope beats the previous `undefined`.
-            const wtaPrefetchAnswerType = (() => {
-                try {
-                    return planAnswer({
-                        question: String(wtaResolvedQuestionForKicks || ''),
-                        source: 'what_to_answer',
-                        speakerPerspective: 'interviewer',
-                        activeMode: snapshotModeInfo,
-                    }).answerType;
-                } catch { return undefined; }
-            })();
-            // Governed document turns resolve through EvidenceResolver inside
-            // WhatToAnswerLLM. Do not start the legacy prefetch in parallel: even
-            // an ignored retrieval is an unauthorized competing evidence path.
-            const modeContextPromise: Promise<string> = options?.activeSkill || docGroundedEnforcementActive || !wtaPrefetchDecision.allowed
-                ? Promise.resolve('') // skill/governed-document mode skips legacy retrieval; blind turn (no user-originated query) skips it too
-                : (async () => {
-                    try {
-                        const { ModesManager } = require('./services/ModesManager') as typeof import('./services/ModesManager');
-                        const mm = ModesManager.getInstance();
-                        if (typeof mm.buildRetrievedActiveModeContextBlockHybrid === 'function') {
-                            // pinnedModeId (#6): parallel-prefetch reads the SAME mode captured
-                            // at t0, so a mid-request mode switch can't mismatch retrieval.
-                            // Phase 3: allowRerank on the LIVE prefetch path only when
-                            // ragSpeculativeRerank is on. The reranker is prewarmed at
-                            // mode activation and this prefetch is consumed under the
-                            // caller's raceWithBudget — so a (warm) rerank costs ~tens of
-                            // ms and an overrun falls through to the non-reranked block.
-                            let allowRerank = false;
-                            try {
-                                // eslint-disable-next-line @typescript-eslint/no-var-requires
-                                const { isRagSpeculativeRerankEnabled } = require('./intelligence/intelligenceFlags');
-                                allowRerank = isRagSpeculativeRerankEnabled();
-                            } catch { /* flag module unavailable → no rerank */ }
-                            return await mm.buildRetrievedActiveModeContextBlockHybrid(
-                                wtaPrefetchQuery, preparedTranscript, 1800, wtaPrefetchAnswerType, true, snapshotModeInfo?.id, allowRerank,
-                                docGroundedEnforcementActive ? { forceDocumentGrounding: true } : undefined,
-                            );
-                        }
-                        return '';
-                    } catch { return ''; }
-                })();
-
             // ── Candidate-profile grounding for interviewer questions ─────────
             // The "What to answer?" path streams with ignoreKnowledgeMode=true, so
             // the KnowledgeOrchestrator never runs here — which is why an
@@ -2523,88 +2364,6 @@ export class IntelligenceEngine extends EventEmitter {
             //      get its candidate contextBlock (projects/experience/skills).
             // We take only the FACTS (contextBlock); the orchestrator's
             // systemPromptInjection (first-person persona) is intentionally
-            // Canonical Knowledge Source gate (2026-07-16): resolve the
-            // lossless per-turn decision ONCE, before any candidate-profile
-            // fetches below. A JD-only or reference_files-only turn must
-            // never trigger the résumé orchestrator. We hoist this BEFORE
-            // the groundable-question block (line 1081) so both candidate-
-            // profile gates consult the SAME canonical decision.
-            // Grounding-campaign3 (2026-07-23): hoisted via `var` so the multi-
-            // family coordinator + the final wtaTurnContract build below can
-            // consume the same decision without reference errors. The earlier
-            // `let` was trapped in the outer hoist block and silently disabled
-            // canonical governance on the non-doc-grounded multi-family path.
-            var _wtaTurnSourceDecision:
-                import('./llm/turnSourceDecision').TurnSourceDecision | null = null;
-            try {
-                // MUST match wtaTurnQuestion / canonicalTurn's expression below.
-                // This previously omitted the caller-supplied `question`, so on
-                // any press where the user typed something that differed from
-                // the last interviewer utterance, the source-authority decision
-                // was resolved for the TRANSCRIPT's question while the answer
-                // type, context route and prompt were resolved for the TYPED
-                // one — two authorities governing one turn with no tie-break.
-                const _wtaQHoist = question || extractedQuestion.latestQuestion || lastInterviewerTurn || '';
-                const _wtaOrchAvail = this.llmHelper.getKnowledgeOrchestrator?.();
-                const _wtaSourceContract = (snapshotModeInfo as any)?.sourceContract ?? null;
-                if (_wtaSourceContract) {
-                    const { resolveExplicitSourceRequests: _r, resolveTurnSourceDecision: _d } = require('./intelligence/context-os/explicitSourceSwitch') as typeof import('./intelligence/context-os/explicitSourceSwitch')
-                        & { resolveTurnSourceDecision?: unknown };
-                    const _tsd = require('./llm/turnSourceDecision');
-                    const _explicitRequests = _r(String(_wtaQHoist));
-                    _wtaTurnSourceDecision = _tsd.resolveTurnSourceDecision({
-                        sourceContract: _wtaSourceContract,
-                        persistedSourceAuthority: _wtaSourceContract.sourceAuthority,
-                        explicitRequest: null,
-                        explicitRequests: _explicitRequests,
-                        availability: {
-                            hasReferenceFiles: Boolean((snapshotModeInfo as any)?.hasReferenceFiles),
-                            hasProfileFacts: Boolean((_wtaOrchAvail as any)?.activeResume?.structured_data),
-                            hasJobDescription: Boolean((_wtaOrchAvail as any)?.activeJD?.structured_data),
-                            hasLiveTranscript: true,
-                            hasMeetingRag: false,
-                        },
-                    });
-                }
-            } catch { /* leave null; legacy gate runs */ }
-            // Candidate-profile gate (never-retrieve): JD-only / reference_files-
-            // only / transcript-only turns must NEVER trigger the résumé
-            // orchestrator. Default true (no decision = legacy gate below).
-            let wtaDecisionAllowsCandidateProfile = true;
-            if (_wtaTurnSourceDecision) {
-                wtaDecisionAllowsCandidateProfile = _wtaTurnSourceDecision.outcome === 'default'
-                    || _wtaTurnSourceDecision.outcome === 'explicit_granted';
-                // An EMPTY allowed list grants nothing (2026-09-05). This gate used
-                // to narrow only when the list was non-empty, so a `default`
-                // decision that granted no evidence at all still let the résumé
-                // orchestrator run. Nothing to read made it a no-op, but the
-                // manual-chat twin (_contractAllowsProfile in ipcHandlers.ts) asks
-                // the contract per kind and would say no here; the two paths now
-                // agree. Never-retrieve means never, not "unless the list is empty".
-                if (_wtaTurnSourceDecision.allowedEvidenceKinds.length === 0) {
-                    wtaDecisionAllowsCandidateProfile = false;
-                }
-                if (_wtaTurnSourceDecision.allowedEvidenceKinds.length > 0) {
-                    // Grounding-campaign fix (2026-07-16): this check previously
-                    // omitted 'profile_jd', so a JD-only-granted turn (e.g.
-                    // jd_requirements_answer, outcome='explicit_granted',
-                    // allowedEvidenceKinds=['profile_jd']) always computed false
-                    // here, even though the canonical decision explicitly granted
-                    // JD access. That blocked orchestrator.processQuestion() from
-                    // ever running, so the model received the answer contract
-                    // (requiredContextLayers: jd) with ZERO grounding evidence and
-                    // confidently fabricated plausible-sounding requirements absent
-                    // from the real JD — a live hallucination on the WTA/meeting-
-                    // overlay path. Mirrors the identical fix already applied to
-                    // the manual-chat path's equivalent gate in ipcHandlers.ts's
-                    // _contractAllowsProfile (Evidence-execution-repair, 2026-07-11).
-                    wtaDecisionAllowsCandidateProfile = wtaDecisionAllowsCandidateProfile
-                        && (_wtaTurnSourceDecision.allowedEvidenceKinds.includes('profile_resume')
-                            || _wtaTurnSourceDecision.allowedEvidenceKinds.includes('projects')
-                            || _wtaTurnSourceDecision.allowedEvidenceKinds.includes('profile_jd'));
-                }
-            }
-
             // ignored so it can't fight UNIVERSAL_WHAT_TO_ANSWER_PROMPT's voice
             // rules. Negotiation/coaching are NOT pulled here — salary stays on
             // its own gated channel. Fully dynamic; resume-derived.
@@ -2620,8 +2379,7 @@ export class IntelligenceEngine extends EventEmitter {
                 const orchestrator: (Record<string, any> & {
                     processQuestion(question: string): Promise<PromptAssemblyResult | null>;
                 }) | undefined = this.llmHelper.getKnowledgeOrchestrator?.();
-                if (orchestrator?.isKnowledgeMode?.() && !strictDocumentGroundedActive
-                    && wtaDecisionAllowsCandidateProfile) {
+                if (orchestrator?.isKnowledgeMode?.()) {
                     const extracted = extractedQuestion;
                     // Only ground question types that resolve to the candidate's
                     // own plain facts. jd_alignment/company questions are
@@ -2779,36 +2537,21 @@ export class IntelligenceEngine extends EventEmitter {
             // assistant" or "I can't share that" — the exact benchmark failures.
             // This supplies FACTS only; the first-person VOICE is owned by the
             // WhatToAnswer prompt. Best-effort and fully guarded.
-            // SOURCE-OWNERSHIP GATE (2026-07-06): generalize the doc-grounded
-            // guard so the profile identity fallback is also blocked in a
-            // transcript_only mode (a meeting where the résumé is not the source).
-            // Derived from the SAME arbiter/resolver the manual + phone paths use,
-            // so all three surfaces share ONE ownership decision. Falls back to the
-            // legacy `!documentGroundedCustomModeActive` guard if the resolver
-            // throws (never more permissive).
-            let wtaProfileAllowed = !documentGroundedCustomModeActive;
+            // SOURCE-OWNERSHIP GATE (2026-07-06): derived from the SAME resolver
+            // the manual + phone paths use, so all three surfaces share ONE
+            // ownership decision.
+            let wtaProfileAllowed = true;
             // Evidence-execution-repair (2026-07-12): hoisted so the Context-OS
             // clarification short-circuit below (a separate try block, ~line
             // 1459) can consult the SAME legacy ownership decision this block
             // computes — see that short-circuit's comment for why.
             let wtaOwnershipDecision: import('./llm/sourceOwnership').SourceOwnershipDecision | null = null;
-            // Canonical Knowledge Source gate (2026-07-16): the lossless
-            // per-turn decision is the authority for whether the candidate
-            // profile orchestrator may even RUN this turn. A JD-only
-            // decision (allowedEvidenceKinds=['profile_jd']) must NEVER
-            // trigger the résumé/prefetch path. The legacy `wtaProfileAllowed`
-            // boolean is kept for callers that consult the contract caps
-            // directly, but the candidate-profile fetch is gated on
-            // wtaDecisionAllowsCandidateProfile alone (already hoisted
-            // above so the legacy orchestrator gate can consult it).
             try {
-                const { buildCustomModeExecutionContract } = require('./llm/customModeExecutionContract');
                 const { resolveSourceOwnership } = require('./llm/sourceOwnership');
                 const { getSourceOwnerEnforcementStage } = require('./intelligence/intelligenceFlags');
                 const { buildTurnContractIfEnabled, allowsEvidence: coAllowsEvidence } = contextOsStatic;
-                // MUST match wtaTurnQuestion / canonicalTurn's expression below
-                // (see the _wtaQHoist comment above): _wtaQ drives planAnswer →
-                // _wtaContract, resolveSourceOwnership and
+                // MUST match wtaTurnQuestion / canonicalTurn's expression below:
+                // _wtaQ drives planAnswer → resolveSourceOwnership and
                 // buildTurnContractIfEnabled — i.e. the EVIDENCE and SOURCE
                 // gates — while canonicalTurn drives the answer type and the
                 // prompt. Omitting `question` here made the two disagree.
@@ -2843,7 +2586,6 @@ export class IntelligenceEngine extends EventEmitter {
                     question: String(_wtaQ),
                     source: 'what_to_answer',
                     speakerPerspective: 'interviewer',
-                    activeMode: snapshotModeInfo,
                 });
                 // Evidence-execution-repair (2026-07-11) + canonical-gate (2026-07-16):
                 // resolve BOTH the legacy scalar AND the multi-request list so
@@ -2859,90 +2601,17 @@ export class IntelligenceEngine extends EventEmitter {
                 const _wtaUserExplicitSource = _wtaExplicitSwitch === 'job_description'
                     ? 'profile'
                     : _wtaExplicitSwitch;
-                const _wtaSourceContract = (snapshotModeInfo as any)?.sourceContract ?? null;
-                // The canonical decision is the authority for capability
-                // issuance. It is null only when no persisted contract exists
-                // (e.g. mid-boot) — the legacy path then runs.
-                // Grounding-campaign3 (2026-07-23): this `var` makes the decision
-                // function-scoped so the multi-family coordinator block below
-                // (~line 1985) and the `wtaTurnContract` build can both consume
-                // it without ReferenceError — the earlier `const` silently
-                // dropped the value into an outer `try` and disabled the
-                // canonical governance on the multi-family path.
-                _wtaTurnSourceDecision = _wtaSourceContract
-                    ? require('./llm/turnSourceDecision').resolveTurnSourceDecision({
-                        sourceContract: _wtaSourceContract,
-                        persistedSourceAuthority: _wtaSourceContract.sourceAuthority,
-                        explicitRequest: _wtaExplicitSwitch,
-                        explicitRequests: _wtaExplicitRequests,
-                        availability: {
-                            hasReferenceFiles: Boolean((snapshotModeInfo as any)?.hasReferenceFiles),
-                            hasProfileFacts: _wtaHasProfile,
-                            hasJobDescription: _wtaHasJd,
-                            hasLiveTranscript: true,
-                            hasMeetingRag: false,
-                        },
-                    })
-                    : null;
-                // Candidate-profile gate: a turn whose decision is JD-only (or
-                // transcript-only / reference_files) must NEVER trigger the
-                // résumé orchestrator. The boolean is the OR of: the decision
-                // is null (legacy fallback allowed) OR the decision explicitly
-                // grants profile_resume / projects.
-                if (_wtaTurnSourceDecision) {
-                    wtaDecisionAllowsCandidateProfile =
-                        _wtaTurnSourceDecision.outcome === 'default'
-                        || _wtaTurnSourceDecision.outcome === 'explicit_granted';
-                    // Same rule as the first assignment (~line 1979): an EMPTY
-                    // allowed list grants nothing. This block re-derives the gate
-                    // from scratch and, until 2026-09-05, silently undid the first
-                    // block's empty-list check on every mode with a persisted
-                    // contract. Both sites now agree; the never-retrieve test asserts
-                    // the rule appears at both.
-                    if (_wtaTurnSourceDecision.allowedEvidenceKinds.length === 0) {
-                        wtaDecisionAllowsCandidateProfile = false;
-                    }
-                    if (_wtaTurnSourceDecision.allowedEvidenceKinds.length > 0) {
-                        wtaDecisionAllowsCandidateProfile = wtaDecisionAllowsCandidateProfile
-                            && (_wtaTurnSourceDecision.allowedEvidenceKinds.includes('profile_resume')
-                                || _wtaTurnSourceDecision.allowedEvidenceKinds.includes('projects')
-                                || _wtaTurnSourceDecision.allowedEvidenceKinds.includes('profile_jd'));
-                    }
-                }
-                const _wtaContract = buildCustomModeExecutionContract({
-                    question: String(_wtaQ),
-                    streamRoute: 'wta_live',
-                    modeId: snapshotModeId ?? null,
-                    modeUniqueId: snapshotModeId ?? null,
-                    answerType: _wtaPlan.answerType,
-                    isCustomMode: snapshotModeInfo?.isCustom === true,
-                    isDocGroundedCustomModeActive: documentGroundedCustomModeActive,
-                    hasReferenceFiles: Boolean((snapshotModeInfo as any)?.hasReferenceFiles),
-                    hasCustomPrompt: Boolean((snapshotModeInfo as any)?.hasCustomPrompt),
-                    hasLiveTranscript: true, // WTA is always transcript-driven
-                    hasProfileFacts: _wtaHasProfile,
-                    hasMeetingRag: false,
-                    hasLongTermMemory: false,
-                    // Real-custom-mode-repair: the mode snapshot's PERSISTED
-                    // contract is authoritative — see
-                    // docs/context-os/real-custom-mode-repair/06_ROOT_CAUSE_REPORT.md.
-                    persistedSourceAuthority: (snapshotModeInfo as any)?.sourceContract?.sourceAuthority ?? null,
-                    userExplicitSource: _wtaUserExplicitSource,
-                    turnSourceDecision: _wtaTurnSourceDecision,
-                });
                 const _wtaOwn = resolveSourceOwnership({
                     question: String(_wtaQ),
-                    contract: _wtaContract,
                     profileContextPolicy: _wtaPlan.profileContextPolicy,
                     answerType: _wtaPlan.answerType,
                     hasProfileFacts: _wtaHasProfile,
-                    turnSourceDecision: _wtaTurnSourceDecision,
                 });
                 wtaOwnershipDecision = _wtaOwn;
                 // Staged enforcement (plan §6): `off` restores the legacy
-                // doc-grounded guard; every other stage honors the resolver.
+                // unconditional allow; every other stage honors the resolver.
                 wtaProfileAllowed = getSourceOwnerEnforcementStage() === 'off'
-                    ? !documentGroundedCustomModeActive
+                    ? true
                     : _wtaOwn.profileAllowed;
 
                 // ── CONTEXT OS M1 (never-retrieve) ──────────────────────────
@@ -2954,16 +2623,13 @@ export class IntelligenceEngine extends EventEmitter {
                 const _wtaEarlyContract = buildTurnContractIfEnabled({
                     surface: 'what_to_answer',
                     question: String(_wtaQ),
-                    activeModeId: snapshotModeId ?? null,
-                    activeModeName: snapshotModeInfo?.name ?? null,
-                    sourceAuthority: _wtaContract.sourceAuthority,
+                    sourceAuthority: null,
                     answerType: _wtaPlan.answerType,
                     plannerVoicePerspective: _wtaPlan.voicePerspective,
-                    hasReferenceFiles: Boolean((snapshotModeInfo as any)?.hasReferenceFiles),
+                    hasReferenceFiles: false,
                     hasProfileFacts: _wtaHasProfile,
                     hasLiveTranscript: true,
                     userExplicitSource: _wtaUserExplicitSource,
-                    turnSourceDecision: _wtaTurnSourceDecision,
                     turnId: _wtaTurnId,
                 });
                 if (_wtaEarlyContract) {
@@ -2976,7 +2642,7 @@ export class IntelligenceEngine extends EventEmitter {
                         || coAllowsEvidence(_wtaEarlyContract, 'profile_project');
                     wtaProfileAllowed = wtaProfileAllowed && contractAllowsCandidateProfileEarly;
                 }
-            } catch { /* keep legacy doc-grounded guard */ }
+            } catch { /* keep the unconditional allow */ }
             // C3 trace (2026-07-19): unconditional log to verify which gate short-circuits the JIT path.
             // Campaign-3 fix v3 (2026-07-19): `wtaProfileAllowed` is set false when the
             // Context OS early contract does NOT grant profile_resume (true for jd_*
@@ -2988,8 +2654,7 @@ export class IntelligenceEngine extends EventEmitter {
             const _jitAnswerType = (() => { try { return _wtaPlan?.answerType ?? null; } catch { return null; } })();
             const _jdShapeAllowed = _jitAnswerType !== null && IntelligenceEngine.shouldJitForAnswerType(_jitAnswerType)
                 && /^jd_/.test(_jitAnswerType);
-            if (!candidateProfile && wtaDecisionAllowsCandidateProfile
-                && (wtaProfileAllowed || _jdShapeAllowed)) {
+            if (!candidateProfile && (wtaProfileAllowed || _jdShapeAllowed)) {
                 try {
                     const orch = this.llmHelper.getKnowledgeOrchestrator?.();
                     const resume = (orch as any)?.activeResume?.structured_data ?? null;
@@ -3029,7 +2694,7 @@ export class IntelligenceEngine extends EventEmitter {
                     // consumer already treats that as "not available".
                     const _c3HasProfile = (() => { try { return _wtaHasProfile ?? false; } catch { return false; } })();
                     const _c3HasJd = (() => { try { return _wtaHasJd ?? false; } catch { return false; } })();
-                    const _c3HasRefFiles = (() => { try { return Boolean((snapshotModeInfo as any)?.hasReferenceFiles); } catch { return false; } })();
+                    const _c3HasRefFiles = false;
                     // Grounding-campaign2 fix (2026-07-20): was `let` — block-
                     // scoped to this try block — but the SourceBadge emit site
                     // ~500 lines below (`_c3SourceLabel`) references
@@ -3115,6 +2780,37 @@ export class IntelligenceEngine extends EventEmitter {
             }
             trace.mark('intent_classified', { intent: intentResult.intent, confidence: intentResult.confidence });
 
+            // Jev answerType classification (2026-10-21, user: "replace properly" /
+            // "wire it in"): a fast Jev call against the LIVE answerType bank
+            // (SkillsManager.buildAnswerTypeBank — whatever skills are currently
+            // enabled and tagged, not a fixed list) replaces AnswerPlanner.ts's
+            // regex cascade as the PRIMARY classifier. Never blocks on a missing
+            // key/timeout/error — `jevAnswerType` stays null and planAnswer falls
+            // straight back to its own regex, unchanged. Awaited here (not fired
+            // speculatively earlier) because this is the manual/WTA turn path, not
+            // SimpleAutoAnswer's timer-driven engine — there is no earlier "early
+            // pass" moment to kick it off from in this flow.
+            let jevAnswerType: string | null = null;
+            try {
+                const { CredentialsManager } = require('./services/CredentialsManager');
+                const apiKey = CredentialsManager.getInstance().getJevApiKey();
+                if (apiKey) {
+                    const { jevClassifyAnswerType } = require('./intelligence/autoAnswer/JevGate');
+                    const { SkillsManager } = require('./services/SkillsManager');
+                    const criteria = SkillsManager.getInstance().buildAnswerTypeBank();
+                    const jevResult = await jevClassifyAnswerType({
+                        apiKey,
+                        question: question || extractedQuestion.latestQuestion || lastInterviewerTurn,
+                        recentTurns: transcriptTurns,
+                        criteria,
+                    });
+                    jevAnswerType = jevResult.answerType;
+                    console.log(`[IntelligenceEngine] Jev classified answerType=${jevAnswerType} (${jevResult.latencyMs}ms)`);
+                }
+            } catch (jevErr: any) {
+                console.warn('[IntelligenceEngine] jevClassifyAnswerType failed, falling back to regex classification:', jevErr?.message || jevErr);
+            }
+
             // Canonical turn seam (observe-only for this first migration): freeze the
             // answer plan, persisted source decision, and derived TurnPlan together.
             // The legacy adapters below retain their established execution behavior,
@@ -3130,15 +2826,8 @@ export class IntelligenceEngine extends EventEmitter {
                     extractedQuestion,
                     intentResult,
                     hasCandidateProfile: Boolean(candidateProfile),
-                    activeMode: snapshotModeInfo,
+                    jevAnswerType,
                 },
-                sourceContract: snapshotSourceContract,
-                explicitRequests: (() => {
-                    try {
-                        const { resolveExplicitSourceRequests } = require('./intelligence/context-os/explicitSourceSwitch');
-                        return resolveExplicitSourceRequests(question || extractedQuestion.latestQuestion || lastInterviewerTurn || '');
-                    } catch { return []; }
-                })(),
                 availability: snapshotSourceAvailability,
             });
             const answerPlan = canonicalTurn.answerPlan;
@@ -3194,7 +2883,6 @@ export class IntelligenceEngine extends EventEmitter {
                     scope: { userId: 'local', meetingId: _s?.getMeetingMetadata?.()?.id ?? undefined },
                     originalQuestion: _q,
                     resolvedQuestion: _q,
-                    modeId: (this.getActiveModeInfo() as any)?.templateType ?? undefined,
                     groundingPolicy: (canonicalTurn.sourceAuthority ?? undefined) as never,
                     retrievalPath: 'GROUNDED',
                     legacyPath: 'IntelligenceEngine.resolveCanonicalTurn',
@@ -3224,8 +2912,7 @@ export class IntelligenceEngine extends EventEmitter {
             trace.mark('context_selected', summarizeContextRoute(contextRoute));
 
             // ── CONTEXT OS (Phase 8, 2026-07-10) ────────────────────────────
-            // Build the WTA TurnContextContract from the SAME mode-derived
-            // sourceAuthority the legacy arbiter computes. Null when Context OS
+            // Build the WTA TurnContextContract. Null when Context OS
             // is off (flag) or the kernel fails — every consumer treats null as
             // legacy behavior. Consumers below: (a) candidateProfile suppression
             // when the contract denies profile evidence (doc-grounded WTA), and
@@ -3233,64 +2920,26 @@ export class IntelligenceEngine extends EventEmitter {
             // repair re-opened profile in doc-grounded turns — baseline §5.5).
             // Narrowing only: the contract can only REMOVE context, never add.
             let wtaTurnContract: import('./intelligence/context-os').TurnContextContract | null = null;
-            // The strict multi-family coordinator below replaces legacy raw profile
-            // injection only when it has resolved a complete packet. Kept separate
-            // from the document-only EvidenceResolver path until both populations
-            // share one bounded packet executor.
-            let wtaContextOsGeneration: import('./intelligence/context-os').ContextOsGenerationContext | undefined;
             // One immutable WTA question must drive contract classification,
             // resolver retrieval, and provider prompting. Never re-derive it in
             // downstream request assembly.
             const wtaTurnQuestion = question || extractedQuestion.latestQuestion || lastInterviewerTurn || '';
             try {
-                const { buildCustomModeExecutionContract: _bldC } = require('./llm/customModeExecutionContract');
                 const { buildTurnContractIfEnabled } = contextOsStatic;
                 const _wtaQ2 = wtaTurnQuestion;
                 const _hasProfile2 = Boolean((this.llmHelper.getKnowledgeOrchestrator?.() as any)?.activeResume?.structured_data);
                 const { resolveExplicitSourceRequest: _wtaResolveSwitch2, toLegacyUserExplicitSource: _wtaToLegacySwitch2 } = require('./intelligence/context-os/explicitSourceSwitch');
                 const _wtaUserExplicitSource2 = _wtaToLegacySwitch2(_wtaResolveSwitch2(String(_wtaQ2)));
-                // Canonical turn owns answer classification and persisted source
-                // authority. The compatibility execution contract remains for its
-                // other legacy projections, but it must receive the already-frozen
-                // decision instead of independently resolving one.
-                const _legacyContract2 = _bldC({
-                    question: String(_wtaQ2),
-                    streamRoute: 'wta_live',
-                    modeId: snapshotModeId ?? null,
-                    modeUniqueId: snapshotModeId ?? null,
-                    answerType: answerPlan.answerType,
-                    isCustomMode: snapshotModeInfo?.isCustom === true,
-                    isDocGroundedCustomModeActive: documentGroundedCustomModeActive,
-                    hasReferenceFiles: snapshotSourceAvailability.hasReferenceFiles,
-                    hasCustomPrompt: Boolean((snapshotModeInfo as any)?.hasCustomPrompt),
-                    hasLiveTranscript: snapshotSourceAvailability.hasLiveTranscript,
-                    hasProfileFacts: snapshotSourceAvailability.hasProfileFacts,
-                    hasMeetingRag: snapshotSourceAvailability.hasMeetingRag,
-                    hasLongTermMemory: false,
-                    persistedSourceAuthority: canonicalTurn.sourceAuthority,
-                    userExplicitSource: _wtaUserExplicitSource2,
-                    turnSourceDecision: canonicalTurn.turnSourceDecision,
-                });
                 wtaTurnContract = buildTurnContractIfEnabled({
                     surface: 'what_to_answer',
                     question: String(_wtaQ2),
-                    activeModeId: snapshotModeId ?? null,
-                    activeModeName: snapshotModeInfo?.name ?? null,
-                    sourceAuthority: canonicalTurn.sourceAuthority ?? _legacyContract2.sourceAuthority,
+                    sourceAuthority: canonicalTurn.sourceAuthority,
                     answerType: answerPlan.answerType,
                     plannerVoicePerspective: answerPlan.voicePerspective,
                     hasReferenceFiles: snapshotSourceAvailability.hasReferenceFiles,
                     hasProfileFacts: snapshotSourceAvailability.hasProfileFacts,
                     hasLiveTranscript: snapshotSourceAvailability.hasLiveTranscript,
                     userExplicitSource: _wtaUserExplicitSource2,
-                    // Canonical governance for the multi-family coordinator:
-                    // thread the persisted decision + the contract's persisted
-                    // switch allowlist into the contract the generator keeps.
-                    // Without `turnSourceDecision`, validateFinalPromptEvidence
-                    // falls open (forbiddenFamilies=[]) for any non-doc-grounded
-                    // turn (LLMHelper.ts senior-review r1 fix).
-                    turnSourceDecision: _wtaTurnSourceDecision,
-                    allowedExplicitSwitches: snapshotSourceContract?.allowedExplicitSwitches ?? null,
                     turnId: _wtaTurnId,
                 });
                 if (wtaTurnContract) {
@@ -3311,7 +2960,7 @@ export class IntelligenceEngine extends EventEmitter {
                         const { buildContextOsTrace, logContextOsTrace } = contextOsStatic;
                         logContextOsTrace(buildContextOsTrace({
                             contract: wtaTurnContract,
-                            sourceAuthority: _legacyContract2.sourceAuthority,
+                            sourceAuthority: canonicalTurn.sourceAuthority ?? 'ask_if_ambiguous',
                             question: String(_wtaQ2),
                             finalAction: 'answer',
                         }));
@@ -3321,175 +2970,6 @@ export class IntelligenceEngine extends EventEmitter {
                 // Context OS is additive — a kernel failure must never break WTA.
                 if (isIntelligenceFlagEnabled('trace')) {
                     console.warn('[CONTEXT-OS] WTA contract build skipped (non-fatal):', contextOsWtaErr?.message);
-                }
-            }
-
-            // ── CONTEXT OS MULTI-FAMILY EVIDENCE PACK (WTA) ─────────────────
-            // Manual chat already resolves one bounded, source-tagged pack through
-            // TurnEvidenceCoordinator. Apply the same strict, flag-gated adapter
-            // here for profile/JD-inclusive canonical decisions. It is deliberately
-            // excluded for transcript/meeting-RAG kinds and plain reference-only
-            // turns: those need their existing specialized retrievers until their
-            // source-tagged adapters are migrated. Any error/time budget overrun
-            // falls through to the established WTA path unchanged.
-            const WTA_COORDINATOR_KINDS = new Set(['reference_files', 'profile_resume', 'projects', 'profile_jd']);
-            const wtaCoordinatorInScope = Boolean(canonicalTurn.turnSourceDecision)
-                && canonicalTurn.requiredEvidenceKinds.length > 0
-                && canonicalTurn.requiredEvidenceKinds.every((kind) => WTA_COORDINATOR_KINDS.has(kind))
-                && canonicalTurn.requiredEvidenceKinds.some((kind) => (
-                    kind === 'profile_resume' || kind === 'projects' || kind === 'profile_jd'
-                ));
-            if (!isSpeculative
-                && !isCodingAnswerType(answerPlan.answerType)
-                && wtaTurnContract
-                && canonicalTurn.turnSourceDecision
-                && wtaCoordinatorInScope
-                && isIntelligenceFlagEnabled('contextOsEvidencePackEnabled')
-                && isIntelligenceFlagEnabled('contextOsMultiFamilyEvidenceEnabled')) {
-                try {
-                    const { TurnEvidenceCoordinator, ProfileEvidenceService } = contextOsStatic;
-                    const { EvidenceResolver } = require('./intelligence/context-os/EvidenceResolver') as typeof import('./intelligence/context-os/EvidenceResolver');
-                    const { classifyQuestion } = require('./services/knowledge/QuestionClassifier') as typeof import('./services/knowledge/QuestionClassifier');
-                    const { queryOkfCards } = require('./services/knowledge/OkfRetriever') as typeof import('./services/knowledge/OkfRetriever');
-                    const { KnowledgeManager } = require('./services/knowledge/KnowledgeManager') as typeof import('./services/knowledge/KnowledgeManager');
-                    // The full mode row and its files were captured synchronously at
-                    // request t0 beside snapshotModeInfo. Do not re-query the active
-                    // mode here: it might now point at another source universe.
-                    const modesManager = snapshotModesManager;
-                    const profileService = new ProfileEvidenceService();
-                    const retrieveReferenceEvidence = canonicalTurn.requiredEvidenceKinds.includes('reference_files')
-                        ? async () => {
-                            if (!snapshotMode || snapshotReferenceFiles.length === 0) {
-                                const { emptyEvidencePack } = require('./intelligence/context-os/evidencePack') as typeof import('./intelligence/context-os/evidencePack');
-                                return emptyEvidencePack({
-                                    turnId: wtaTurnContract!.turnId,
-                                    sourceOwner: wtaTurnContract!.sourceOwner,
-                                    requestedProperty: wtaTurnContract!.requestedProperty,
-                                    answerPolicy: 'refuse_insufficient_evidence',
-                                });
-                            }
-                            if (!modesManager) {
-                                const { emptyEvidencePack } = require('./intelligence/context-os/evidencePack') as typeof import('./intelligence/context-os/evidencePack');
-                                return emptyEvidencePack({
-                                    turnId: wtaTurnContract!.turnId,
-                                    sourceOwner: wtaTurnContract!.sourceOwner,
-                                    requestedProperty: wtaTurnContract!.requestedProperty,
-                                    answerPolicy: 'refuse_insufficient_evidence',
-                                });
-                            }
-                            const resolver = new EvidenceResolver({
-                                // The t0 snapshot is deep-frozen; the resolver's
-                                // deps interface wants mutable shapes, so hand it
-                                // shallow copies. The resolver never mutates them.
-                                getModeSnapshot: () => ({ ...snapshotMode }) as any,
-                                getReferenceFiles: (modeId: string) => (
-                                    modeId === snapshotMode.id ? snapshotReferenceFiles.map((file) => ({ ...file })) : []
-                                ) as any,
-                                hybridRetriever: {
-                                    retrieveHybrid: (mode: any, files: any, options: any) => (
-                                        modesManager.retrieveHybridRaw(mode, files, options)
-                                    ),
-                                } as any,
-                                knowledgeManager: {
-                                    getPackForFile: (fileId: string) => KnowledgeManager.getInstance().getPackForFile(fileId),
-                                } as any,
-                                classifyQuestion,
-                                queryOkfCards,
-                            });
-                            return (await resolver.resolve({
-                                turnId: wtaTurnContract!.turnId,
-                                question: wtaTurnQuestion,
-                                sourceContract: wtaTurnContract!,
-                                activeMode: { modeId: snapshotMode.id, modeUniqueId: snapshotMode.id },
-                                requestedProperty: wtaTurnContract!.requestedProperty,
-                                transcript: preparedTranscript,
-                            })).pack;
-                        }
-                        : undefined;
-                    const coordinator = new TurnEvidenceCoordinator();
-                    // Track supersession so an in-flight coordinator never blocks
-                    // a newer WTA request. The owning controller already aborted
-                    // any prior provider stream — but this additional check
-                    // avoids completing a packet whose result no longer matters.
-                    const WTA_COORDINATOR_BUDGET_MS = documentGroundedCustomModeActive ? 2000 : 1000;
-                    const coordinatorResult = await Promise.race([
-                        coordinator.resolve({
-                            decision: canonicalTurn.turnSourceDecision,
-                            contract: wtaTurnContract,
-                            retrieveReferenceEvidence,
-                            retrieveProfileEvidence: () => profileService.retrieveEvidence({
-                                question: wtaTurnQuestion,
-                                contract: wtaTurnContract!,
-                                profile: snapshotProfileFacts,
-                                jobDescription: snapshotJobDescriptionFacts,
-                                answerType: answerPlan.answerType,
-                            }),
-                        }),
-                        new Promise<null>((resolve) => setTimeout(() => resolve(null), WTA_COORDINATOR_BUDGET_MS)),
-                    ]);
-                    if (!coordinatorResult) throw new Error(`TurnEvidenceCoordinator exceeded ${WTA_COORDINATOR_BUDGET_MS}ms budget`);
-                    if (isWtaSuperseded()) {
-                        // A newer request superseded this one mid-resolution.
-                        // Discard the packet; legacy pack handling on the next
-                        // request takes over. Never persist this result.
-                        wtaContextOsGeneration = undefined;
-                        recordWtaCancellation();
-                        return null;
-                    }
-                    wtaContextOsGeneration = {
-                        contract: wtaTurnContract,
-                        turnQuestion: wtaTurnQuestion,
-                        evidencePack: coordinatorResult.pack,
-                        modeSnapshot: {
-                            modeId: snapshotModeId ?? null,
-                            modeName: snapshotModeInfo?.name ?? null,
-                            sourceAuthority: canonicalTurn.sourceAuthority ?? 'ask_if_ambiguous',
-                        },
-                        // Grounding-campaign3 (2026-07-23): the persisted
-                        // decision is the authority for capability issuance
-                        // AND for LLMHelper's final-prompt validator. Without
-                        // this field, validateFinalPromptEvidence falls open
-                        // (`forbiddenFamilies=[]`) and a JD-only decision can
-                        // leak résumé content through the rendered pack.
-                        turnSourceDecision: canonicalTurn.turnSourceDecision,
-                        // A refusal pack only GOVERNS when the mode's authority
-                        // promises a bounded universe (evidenceRequired
-                        // authorities). profile_only/general_mixed turns whose
-                        // retrieval came back empty fall through to the legacy
-                        // path so the model answers — live report 2026-08-11:
-                        // a WTA screenshot turn in a looking-for-work mode was
-                        // governed into "not directly mentioned in the
-                        // uploaded material" with zero files and an empty
-                        // question, while the same screenshot answered fine on
-                        // manual-chat. packGovernsGeneration is the tested
-                        // predicate for that line.
-                        govern: contextOsStatic.packGovernsGeneration({
-                            answerPolicy: coordinatorResult.pack.answerPolicy,
-                            sourceAuthority: canonicalTurn.sourceAuthority ?? null,
-                            hasReferenceFiles: Boolean((snapshotModeInfo as any)?.hasReferenceFiles),
-                        }),
-                    };
-                    // The typed pack is now the sole factual injection. Do not also
-                    // pass the JIT's raw profile XML into WhatToAnswerLLM.
-                    // ONLY when the pack actually governs: an ungoverned turn
-                    // (refusal pack in a non-bounded mode, 2026-08-11) runs the
-                    // legacy path, and stripping its profile XML here would
-                    // change legacy behaviour as a side effect of the fix.
-                    if (wtaContextOsGeneration.govern) candidateProfile = '';
-                    wtaTrace.noteContext({
-                        source: 'context_os_turn_evidence_coordinator',
-                        trustLevel: 'high',
-                        requested: true,
-                        retrieved: coordinatorResult.pack.items.length > 0,
-                        included: coordinatorResult.pack.answerPolicy === 'answer'
-                            || coordinatorResult.pack.answerPolicy === 'answer_with_uncertainty',
-                        reason: coordinatorResult.failures.length > 0
-                            ? `coordinator_failures:${coordinatorResult.failures.map((failure) => `${failure.family}:${failure.reason}`).join(',')}`
-                            : 'coordinator_multi_family_pack',
-                    });
-                } catch (coordinatorErr: any) {
-                    wtaContextOsGeneration = undefined;
-                    console.warn('[CONTEXT-OS] WTA TurnEvidenceCoordinator skipped (non-fatal):', coordinatorErr?.message || coordinatorErr);
                 }
             }
 
@@ -3514,12 +2994,11 @@ export class IntelligenceEngine extends EventEmitter {
                 // the same dead-end — so the bypass now uses the engine's own
                 // visual-context predicate rather than re-deriving a subset.
                 && !_wtaHasVisualContext
-                // And a clarify born of a reference-bound mode with ZERO files
-                // is not actionable — there is no universe to disambiguate
-                // into. See clarificationIsActionable (refusalPolicy.ts).
+                // A clarify with nothing to disambiguate into is not actionable.
+                // See clarificationIsActionable (refusalPolicy.ts).
                 && contextOsStatic.clarificationIsActionable({
                     sourceAuthority: canonicalTurn.sourceAuthority ?? null,
-                    hasReferenceFiles: Boolean((snapshotModeInfo as any)?.hasReferenceFiles),
+                    hasReferenceFiles: false,
                 })) {
                 try {
                     const { buildSourceClarification, buildContextOsTrace, logContextOsTrace } = contextOsStatic;
@@ -3540,10 +3019,10 @@ export class IntelligenceEngine extends EventEmitter {
                         ? require('./llm/sourceOwnership').buildSourceSwitchClarification(
                             wtaOwnershipDecision.owner,
                             wtaOwnershipDecision.requestedSource ?? null,
-                            { hasReferenceFiles: Boolean((snapshotModeInfo as any)?.hasReferenceFiles) },
+                            { hasReferenceFiles: false },
                         )
                         : buildSourceClarification({
-                            hasReferenceFiles: Boolean((snapshotModeInfo as any)?.hasReferenceFiles),
+                            hasReferenceFiles: false,
                             hasProfileFacts: Boolean((this.llmHelper.getKnowledgeOrchestrator?.() as any)?.activeResume?.structured_data),
                             hasLiveTranscript: true, // WTA is always transcript-driven
                         });
@@ -3651,44 +3130,9 @@ export class IntelligenceEngine extends EventEmitter {
 
             trace.mark('provider_request_started', { answerType: answerPlan.answerType });
 
-            // Assemble the immutable request snapshot now that generationId is minted.
-            // It carries the t0 mode (so WTA's prompt builders read the SAME mode the
-            // plan above used — #6), the correlation ids (#9), and the generationId
-            // stamped onto every live token (#3).
-            // CONTEXT OS H1: build a generation context for the WTA typed pack
-            // when the flag is on and this is a doc-grounded WTA turn with a
-            // contract. The pack is built inside WhatToAnswerLLM from the mode
-            // block (no double retrieval) and governs the factual prompt.
-            if (!wtaContextOsGeneration
-                && wtaTurnContract
-                && docGroundedEnforcementActive
-                // Live proof 2026-08-11: documentGroundedCustomModeActive can be
-                // TRUE with hasReferenceFiles FALSE (custom mode, contract seeded
-                // reference_files_primary, zero files). Governing that turn
-                // builds an empty pack whose answerPolicy is ask_clarification,
-                // and the surface then yielded contract.reason — the raw
-                // developer diagnostic — to the user. A doc-grounded govern
-                // with no documents governs nothing: require the files.
-                && Boolean((snapshotModeInfo as any)?.hasReferenceFiles)
-                && isIntelligenceFlagEnabled('contextOsEvidencePackEnabled')) {
-                wtaContextOsGeneration = {
-                    contract: wtaTurnContract,
-                    turnQuestion: wtaTurnQuestion,
-                    evidencePack: null,
-                    modeSnapshot: {
-                        modeId: snapshotModeId ?? null,
-                        modeName: snapshotModeInfo?.name ?? null,
-                        // R7 (2026-08-12): was contract.reason — a diagnostic
-                        // sentence — which then flowed into every benchmark
-                        // audit row for site-2-governed turns. Merge seam
-                        // (2026-08-15): 'legacy', not null — the snapshot field
-                        // is string-typed and 'legacy' is the convention.
-                        sourceAuthority: canonicalTurn.sourceAuthority ?? 'legacy',
-                    },
-                    turnSourceDecision: canonicalTurn.turnSourceDecision,
-                    govern: true,
-                };
-            }
+            // Assemble the immutable request snapshot now that generationId is minted:
+            // the correlation ids (#9) and the generationId stamped onto every live
+            // token (#3).
             // CONTEXT INTELLIGENCE V3 (Phase 6) — WTA adoption, second surface.
             //
             // Same contract as the manual-chat wiring: flag off or ANY failure
@@ -3705,7 +3149,7 @@ export class IntelligenceEngine extends EventEmitter {
             const wtaV3Prompt = await (async () => {
                 try {
                     const { buildV3Prompt } = require('./context-intelligence/orchestration/engine-bridge');
-                    const _ctx = this.v3ModeRetrievalContext();
+                    const _ctx = this.v3RetrievalContext();
                     if (!_ctx) return undefined;
                     // Skill auto-triggering, wired to the LIVE surface (2026-09-14).
                     // This previously existed only on the manual-chat IPC handler
@@ -3765,14 +3209,6 @@ export class IntelligenceEngine extends EventEmitter {
                         // this surface". It does not, yet.
                         multiTurnHistory: isIntelligenceFlagEnabled('chatHistoryMultiTurn'),
                         question: String(wtaTurnQuestion || ''),
-                        modeTemplateType: _ctx.raw,
-                        modeUniqueId: _ctx.modeUniqueId,
-                        modeName: _ctx.modeName,
-                        attachedSourceCount: _ctx.attachedSourceCount,
-                        attachedFileNames: _ctx.attachedFileNames,
-                        profileSourceCount: _ctx.profileSourceCount,
-                        resolvedProfileSources: _ctx.resolvedProfileSources,
-                        extraAllowedSourceTypes: _ctx.extraAllowedSourceTypes as never[],
                         // sessionId scopes the V3 conversation-state store. Left
                         // unset it fell back to the literal 'engine', so every
                         // WTA turn across every meeting shared one key.
@@ -3837,11 +3273,6 @@ export class IntelligenceEngine extends EventEmitter {
                         // sensitive chunks stay gated.
                         realtimeInstruction: (() => {
                             const parts: string[] = [];
-                            try {
-                                const { ModesManager } = require('./services/ModesManager');
-                                const pinned = ModesManager.getInstance().getActiveModePinnedInstructions?.(answerPlan.answerType, snapshotModeInfo?.id) || '';
-                                if (pinned) parts.push(pinned);
-                            } catch { /* pinned instructions unavailable — length line below still rides */ }
                             // RC-5 (session C, 2026-08-21): the V3 user message
                             // replaces the whole <answer_contract>, and with it
                             // the only per-turn LENGTH target the model ever saw
@@ -3912,75 +3343,16 @@ export class IntelligenceEngine extends EventEmitter {
                                         hasImages: (imagePaths?.length ?? 0) > 0,
                                         screenText: _screenText || undefined,
                                     });
-                                // ── T3: the live spoken surface asks for SPOKEN WORDS ──
-                                //
-                                // This resolved `action: 'answer'`, which is the
-                                // manual-chat contract. `what_to_say` is this
-                                // surface's own action — `runWhatShouldISay` is
-                                // literally its caller — and it carries the one
-                                // instruction the live overlay most needs:
-                                // "Output only the exact words the user should
-                                // say next in the active role. No coaching,
-                                // alternatives, labels, or quotation marks."
-                                // Measured: that sentence is absent from the
-                                // composed prompt under 'answer' and present
-                                // under 'what_to_say'.
-                                //
-                                // NOT on coding turns, and that exception is the
-                                // point. Dumping all four combinations shows
-                                // `what_to_say` + codingTask composes BOTH
-                                // "output only the exact words to say" AND the
-                                // six-section coding contract (Complexity, Dry
-                                // Run) into one prompt — two instructions that
-                                // cannot both be obeyed. A coding answer on the
-                                // live surface is a written artifact, not words
-                                // to read aloud, so it keeps 'answer'.
-                                //
-                                // The findings doc also expected this switch to
-                                // restore Team Meet's "only when directly
-                                // addressed" overlay rule. It does not need to:
-                                // that rule is ALREADY present under 'answer'
-                                // (verified by dumping the composed prompt for
-                                // all four combinations), so that half of the
-                                // finding did not reproduce.
-                                // `codingSignals.codingTask` is in this OR for a
-                                // reason found by review. `_promoted` is defined
-                                // as `!codingSignals.codingTask && …`, so it goes
-                                // FALSE exactly when the signals say coding — and
-                                // the bridge's `codingTask` is
-                                // `isCodingAnswerType(answerPlan.answerType)`,
-                                // which is false for `unknown_answer`. A deictic
-                                // ask ("how do I do this?") over a code template
-                                // on screen therefore satisfied NEITHER term.
-                                //
-                                // That turn would have taken 'what_to_say' — "no
-                                // coaching, alternatives, LABELS" — while
-                                // `wtaPromotedScreenCoding` independently armed
-                                // the CodingStreamGate and the post-stream repair
-                                // to enforce the six-section shape. The prompt
-                                // would forbid the very headings the repair
-                                // requires, so every such answer would be
-                                // deterministically rewritten. Three call sites
-                                // asking the same question three ways is the
-                                // divergence the 2026-08-22 note above exists to
-                                // end; this makes them agree.
-                                const _liveCoding = codingTask || codingSignals.codingTask || _promoted;
-                                // EXPLANATORY modes keep 'answer'. Its text
-                                // branches — "in a live role mode, output the
-                                // exact words that role should say; IN DIRECT CHAT
-                                // OR AN EXPLANATORY MODE, ANSWER THE USER
-                                // DIRECTLY" — and `what_to_say` has no such
-                                // branch. The per-mode voice table is the source
-                                // of truth: `lecture` reads "a quiet study partner
-                                // explaining to the student … never speak as the
-                                // student", and `general` reads "the assistant in
-                                // direct chat, or the user's own voice … as the
-                                // moment requires". Handing either a
-                                // script-for-the-user contract turns "what is the
-                                // professor's definition of entropy?" into words
-                                // to recite instead of an explanation.
-                                const _explanatoryMode = snapshotModeInfo?.templateType === 'lecture'
-                                    || snapshotModeInfo?.templateType === 'general';
+                                // The live action is 'answer', not 'what_to_say': 'answer'
+                                // branches "in a live role mode, output the exact words
+                                // that role should say; IN DIRECT CHAT OR AN EXPLANATORY
+                                // MODE, ANSWER THE USER DIRECTLY", and the general voice
+                                // reads "the assistant in direct chat, or the user's own
+                                // voice … as the moment requires". (This was keyed on the
+                                // active mode being lecture/general — every turn, now that
+                                // general is the only prompt; coding turns already used
+                                // 'answer' because 'what_to_say' + the coding contract
+                                // compose two instructions that cannot both be obeyed.)
                                 // ── T3: the repeat-press directive, on the SYSTEM channel ──
                                 //
                                 // Its only carrier was `intentContext` ->
@@ -4002,9 +3374,8 @@ export class IntelligenceEngine extends EventEmitter {
                                 // and belongs on the same channel that already
                                 // carries the coding contract it refers to.
                                 const _base = resolveV2SystemPrompt({
-                                    action: (_liveCoding || _explanatoryMode) ? 'answer' : 'what_to_say',
+                                    action: 'answer',
                                     tier: v2TierForPromptTier(this.llmHelper.getPromptTier?.()),
-                                    activeMode: snapshotModeInfo ?? undefined,
                                     codingTask: codingTask || _promoted,
                                     codingTaskKind: codingSignals.codingTaskKind ?? (_promoted ? 'dsa' : undefined),
                                     codingFormat: codingSignals.codingFormat,
@@ -4048,15 +3419,11 @@ export class IntelligenceEngine extends EventEmitter {
             })();
 
             const requestSnapshot: WhatToAnswerRequestSnapshot = Object.freeze({
-                activeModeInfo: snapshotModeInfo,
-                modeId: snapshotModeId,
-                modeUniqueId: snapshotModeInfo?.id,
                 requestId: trace.requestId,
                 sessionId: this.currentSessionId ?? undefined,
                 meetingId: meetingMarker,
                 surface: 'what_to_answer' as const,
                 generationId,
-                ...(wtaContextOsGeneration ? { contextOsGeneration: wtaContextOsGeneration } : {}),
                 ...(wtaV3Prompt ? { v3Prompt: wtaV3Prompt } : {}),
             });
 
@@ -4076,17 +3443,14 @@ export class IntelligenceEngine extends EventEmitter {
 
             // RC-03 fix: hold a reference to the generator so we can call .return()
             // to properly terminate the network request when a new generation starts.
-            // Note: options?.domContext is the optional browser DOM context captured via the companion
-            // extension. When provided, it is securely routed through the sanitization pipeline.
-            // PI v3 (W5): modeContextPromise is the parallel-prefetched mode-context retrieval
-            // (overlaps intent classification + profile grounding). Both args coexist —
-            // generateStream's signature is (…activeSkill, domContext, candidateProfile, answerPlan, preFetchedModeContext).
+            // Note: options?.domContext is the optional captured page context. When
+            // provided, it is securely routed through the sanitization pipeline.
             wtaTrace.lifecycle('evidence_selected', {
                 selectedEvidenceCount: candidateProfile.trim() ? 1 : 0,
                 renderedEvidenceCount: candidateProfile.trim() ? 1 : 0,
                 hasDirectEvidence: Boolean(candidateProfile.trim()),
-                sourceKinds: _wtaTurnSourceDecision?.allowedEvidenceKinds ?? [],
-                sourceOwner: _wtaTurnSourceDecision?.owner ?? 'legacy',
+                sourceKinds: [],
+                sourceOwner: 'legacy',
             }).lifecycle('prompt_built', {
                 answerType: answerPlan.answerType,
                 sourceAuthority: canonicalTurn.sourceAuthority ?? 'legacy',
@@ -4100,7 +3464,7 @@ export class IntelligenceEngine extends EventEmitter {
             // session transcript and usage, and fed to the NEXT turn as
             // prior_assistant_responses evidence.
             const wtaTruncation = { truncated: false };
-            const stream = this.whatToAnswerLLM.generateStream(preparedTranscript, temporalContext, intentResult, imagePaths, screenContext, options?.promptInstruction, options?.activeSkill, options?.domContext, candidateProfile || undefined, answerPlan, modeContextPromise, requestSnapshot, whatToAnswerCancellationToken.signal, wtaTruncation);
+            const stream = this.whatToAnswerLLM.generateStream(preparedTranscript, temporalContext, intentResult, imagePaths, screenContext, options?.promptInstruction, options?.activeSkill, options?.domContext, candidateProfile || undefined, answerPlan, requestSnapshot, whatToAnswerCancellationToken.signal, wtaTruncation);
             let streamAborted = false;
             let emittedStreamingToken = false;
             let streamingTokenBuffer = '';
@@ -5071,333 +4435,6 @@ export class IntelligenceEngine extends EventEmitter {
                 }
             }
 
-            // Document-grounded WTA validator parity (seminar hardening 2026-07-06).
-            // The manual chat path already detects false refusals, incomplete
-            // numeric/list answers, unsupported numeric claims, and absent facts.
-            // WTA previously shipped `lecture_answer` output after only structural
-            // no-op validation, so a weak model could say "not uploaded", omit the
-            // GPU/batch/LR values, or invent a cost even when retrieval had enough
-            // evidence. Re-run retrieval on the LIVE WTA path, validate against the
-            // exact retrieved excerpts, then do one bounded repair using a broader
-            // retrieval window. Zero-fabrication remains sacred: repairs that add a
-            // number+unit not present in the evidence are rejected.
-            try {
-                // Review finding F1 (2026-08-12): the SEVENTH strictness
-                // consumer, missed by the layer-5 migration. On the broad flag
-                // this validator ran for template-seeded fileless modes, built
-                // an empty retrievedBlock, and OVERWROTE a correct streamed
-                // answer with "I could not find that in the retrieved sections
-                // of the document." — one typed question away from the fixed
-                // turn. Enforcement (strict OR broad-with-files, = the manual
-                // twin's gate) + files + doc-shaped answer are all required —
-                // R1 (2026-08-12): strict-only here dropped the
-                // zero-fabrication validator for seeded modes WITH files.
-                if (!isCoding && docGroundedEnforcementActive
-                    && Boolean((snapshotModeInfo as any)?.hasReferenceFiles)
-                    && isDocGroundedAnswerType(answerPlan.answerType)
-                    // Screenshot outranks the doc-grounded swap (2026-08-19):
-                    // with user-attached pixels the streamed answer is
-                    // legitimately grounded in the SCREENSHOT, so validating it
-                    // against document excerpts is a category error that can
-                    // REPLACE a correct answer with "I could not find that in
-                    // the retrieved sections of the document." Same line as
-                    // declineYieldsToAttachedImages (refusalPolicy.ts).
-                    && !_wtaHasVisualContext
-                    && this.currentGenerationId === generationId) {
-                    const docQuestion = (answerPlan.question || question || extractedQuestion.latestQuestion || lastInterviewerTurn || '').trim();
-                    // T4 (2026-08-28) — see the long note at the docContextBlock
-                    // assignment below. `_v3Composed` says the answer was grounded in
-                    // V3's evidence, so that is what it must be validated against.
-                    const _v3Composed = _v3ComposedTurn;
-                    const _v3EvidenceBlock = (requestSnapshot.v3Prompt?.evidenceBlock ?? '').trim();
-                    // A V3 turn that carried NO evidence cannot be checked against
-                    // document excerpts at all: the composer already told the model so
-                    // and shaped the answer around that absence. Replacing it with "I
-                    // could not find that in the retrieved sections" would claim
-                    // sections were searched when none were.
-                    if (_v3Composed && !_v3EvidenceBlock) {
-                        trace.mark('validation_completed', { reason: 'v3_turn_carried_no_evidence_to_validate_against' });
-                    } else if (docQuestion) {
-                        const { ModesManager } = require('./services/ModesManager') as typeof import('./services/ModesManager');
-                        const mm = ModesManager.getInstance();
-                        const buildDocContext = async (relaxed: boolean): Promise<string> => {
-                            const opts = {
-                                forceDocumentGrounding: true,
-                                followUpReferentHint: temporalContext?.previousResponses?.slice(-1)?.[0],
-                                ...(relaxed ? { relaxed: true, topK: 24 } : {}),
-                            };
-                            if (typeof mm.buildRetrievedActiveModeContextBlockHybrid === 'function') {
-                                return await mm.buildRetrievedActiveModeContextBlockHybrid(
-                                    docQuestion,
-                                    preparedTranscript,
-                                    relaxed ? 5200 : undefined,
-                                    answerPlan.answerType,
-                                    true,
-                                    requestSnapshot.modeUniqueId,
-                                    true,
-                                    opts,
-                                );
-                            }
-                            return mm.buildRetrievedActiveModeContextBlock(
-                                docQuestion,
-                                preparedTranscript,
-                                relaxed ? 5200 : undefined,
-                                answerPlan.answerType,
-                                true,
-                                requestSnapshot.modeUniqueId,
-                                opts,
-                            );
-                        };
-
-                        // Evidence-execution-repair (2026-07-11): when this turn was
-                        // governed by EvidenceResolver/typed-pack generation inside
-                        // WhatToAnswerLLM (wtaContextOsGeneration.evidencePack was
-                        // populated during the stream — see WhatToAnswerLLM.ts H1
-                        // block), reuse that SAME pack for the validator's initial
-                        // check instead of re-retrieving. This was an independent
-                        // second retrieval with different relaxed/topK params, run
-                        // AFTER the answer already streamed — the validator could
-                        // see evidence the answer was never grounded in. The relaxed
-                        // retry below (a genuinely different, WIDER query) still
-                        // runs on validation failure regardless of governance —
-                        // that is a deliberate second attempt at repair, not a
-                        // duplicate of the first-pass retrieval.
-                        // Code-review 2026-08-12: keyed on pack PRESENCE, but a
-                        // pack rides along even when it does NOT govern
-                        // (packGovernsGeneration false — the layer-1
-                        // fall-through). Such a pack has no items, so this
-                        // validator checked the answer against an EMPTY
-                        // evidence block for a turn the legacy retrieval path
-                        // actually answered, and refused it. Match
-                        // WhatToAnswerLLM's gate: govern, not presence.
-                        const _governedPack = wtaContextOsGeneration?.govern
-                            ? wtaContextOsGeneration.evidencePack
-                            : undefined;
-                        // T4 (2026-08-28) — VALIDATE AGAINST THE BLOCK THAT WAS SENT.
-                        //
-                        // This is the same repair as the 2026-07-11 note above, applied
-                        // to the layer that now composes most turns. When V3 composed
-                        // the prompt, the answer was grounded in V3's evidence
-                        // (`_v3p.user`) — a DIFFERENT evidence set from anything
-                        // `buildDocContext` returns, because that helper re-runs the
-                        // LEGACY retrieval with its own params, minutes of model time
-                        // after the fact. Judging a V3 answer by a legacy re-retrieval
-                        // and then overwriting it with the canonical refusal is not
-                        // validation; it is a second opinion from a witness who was not
-                        // in the room.
-                        //
-                        // Note this is NOT a blanket V3 exemption. A blanket exemption
-                        // was the obvious reading of the finding and it is the wrong
-                        // fix: V3 is the default path, so exempting it would retire the
-                        // zero-fabrication guard for essentially every WTA turn. The
-                        // guard stays on — it is simply pointed at the right evidence.
-                        let docContextBlock = _v3Composed
-                            ? _v3EvidenceBlock
-                            : (_governedPack && _governedPack.items.length > 0)
-                                ? _governedPack.items.map((it) => `[Section: ${it.pointer?.section || it.sourceId}]\n${it.text}`).join('\n\n')
-                                : await buildDocContext(false);
-                        const hasOkfEvidence = /STRUCTURED KNOWLEDGE CARDS|Direct quote|knowledge_card/i.test(docContextBlock);
-                        const firstCheck = validateDocumentGroundedAnswer({
-                            question: docQuestion,
-                            answer: fullAnswer,
-                            retrievedBlock: docContextBlock,
-                            answerType: answerPlan.answerType as DocumentQuestionShape,
-                            hasOkfEvidence,
-                        });
-
-                        if (!firstCheck.ok) {
-                            trace.mark('validation_failed', { reason: firstCheck.reason, action: firstCheck.action });
-                            // Diagnosable from the user's debug log (2026-09-07): every
-                            // overwrite investigated this session had to be re-derived
-                            // offline because the reason lived only in the trace.
-                            console.log('[IntelligenceEngine] doc-grounded validation failed', {
-                                reason: firstCheck.reason, action: firstCheck.action,
-                                missing: firstCheck.missing.slice(0, 6), coverage: firstCheck.coverage.reason,
-                                evidenceChars: docContextBlock.length, v3: _v3Composed,
-                            });
-                            if (firstCheck.action === 'refuse') {
-                                // T4 — ONE REWRITTEN-QUERY RETRIEVAL BEFORE REFUSING.
-                                //
-                                // The pre-existing retry re-retrieved with the SAME
-                                // query text that had just failed. A second identical
-                                // retrieval is not a second attempt; it is the first
-                                // attempt again, and the refusal shipped whenever the
-                                // first pass ranked the answer out.
-                                //
-                                // `rewriteQueryForRetry` is the port's own distillation
-                                // (retrieval/query-rewrite.ts), generalized: it fires
-                                // only when the question carries a structural handle the
-                                // first pass may have ranked past — an exact identifier
-                                // that no admitted chunk contains, or a document-position
-                                // compound lexical search reads as part of the head term.
-                                // With neither, it returns null and no retrieval is spent.
-                                //
-                                // Bounded at ONE extra retrieval, and it only ever
-                                // ADDS evidence: on success the answer is re-validated
-                                // against the wider block, and `computeEvidenceCoverage`
-                                // — the fabrication guard — is untouched and still has
-                                // the final word. This sits in FRONT of it, never inside.
-                                let rescued = false;
-                                try {
-                                    const { rewriteQueryForRetry } = require('./context-intelligence/retrieval/query-rewrite') as typeof import('./context-intelligence/retrieval/query-rewrite');
-                                    const rewrite = rewriteQueryForRetry(docQuestion, docContextBlock);
-                                    if (rewrite) {
-                                        const opts = { forceDocumentGrounding: true, relaxed: true, topK: 24 };
-                                        const retriedBlock = typeof mm.buildRetrievedActiveModeContextBlockHybrid === 'function'
-                                            ? await mm.buildRetrievedActiveModeContextBlockHybrid(
-                                                rewrite.query, preparedTranscript, 5200, answerPlan.answerType,
-                                                true, requestSnapshot.modeUniqueId, undefined, opts)
-                                            : mm.buildRetrievedActiveModeContextBlock(
-                                                rewrite.query, preparedTranscript, 5200, answerPlan.answerType,
-                                                true, requestSnapshot.modeUniqueId, opts);
-                                        if (retriedBlock && retriedBlock.trim()) {
-                                            // Validate against the UNION: the rewritten
-                                            // query is narrower by construction, so
-                                            // replacing the block could lose evidence
-                                            // the first pass legitimately found.
-                                            const widened = `${docContextBlock}\n\n${retriedBlock}`.trim();
-                                            const recheck = validateDocumentGroundedAnswer({
-                                                question: docQuestion,
-                                                answer: fullAnswer,
-                                                retrievedBlock: widened,
-                                                answerType: answerPlan.answerType as DocumentQuestionShape,
-                                                hasOkfEvidence: /STRUCTURED KNOWLEDGE CARDS|Direct quote|knowledge_card/i.test(widened),
-                                            });
-                                            if (recheck.ok) {
-                                                docContextBlock = widened;
-                                                rescued = true;
-                                                trace.mark('validation_completed', {
-                                                    reason: 'doc_grounded_rescued_by_rewritten_query',
-                                                    rewrite: rewrite.reason,
-                                                });
-                                            }
-                                        }
-                                    }
-                                } catch (retryErr: any) {
-                                    // A failed rescue must never be worse than no rescue.
-                                    console.warn('[IntelligenceEngine] rewritten-query re-retrieval skipped:', retryErr?.message || retryErr);
-                                }
-                                if (!rescued) {
-                                    // ALWAYS ANSWER (2026-09-07, owner's direction): the
-                                    // streamed answer is what the model said over the
-                                    // evidence it was actually given. Replacing it with
-                                    // "I could not find that in the retrieved sections"
-                                    // was measured to destroy CORRECT answers far more
-                                    // often than it caught fabrication (unit synonyms,
-                                    // dates, the question's own subject, an unparsed
-                                    // evidence format). The verdict is logged for
-                                    // diagnosis; the answer the user watched stream stands.
-                                    console.log('[IntelligenceEngine] doc-grounded coverage check failed — keeping the streamed answer', { coverage: firstCheck.coverage.reason });
-                                    trace.mark('validation_completed', { reason: 'doc_grounded_kept_original_over_refusal', coverage: firstCheck.coverage.reason });
-                                }
-                            } else {
-                                const relaxedBlock = await buildDocContext(true);
-                                if (relaxedBlock.trim()) docContextBlock = relaxedBlock;
-                                const missingLine = firstCheck.missing.length > 0
-                                    ? `\nKnown missing values/items from the evidence: ${firstCheck.missing.join(', ')}`
-                                    : '';
-                                wtaTrace.lifecycle('repairing', { reason: 'document_grounded', repairCount: 1 });
-                                const repairPrompt = [
-                                    '<rewrite_instructions note="follow these; never repeat them">',
-                                    `The previous answer failed document-grounded validation: ${firstCheck.reason}.`,
-                                    'Rewrite the answer using the retrieved document excerpts for every document-specific fact. If a requested fact is not present in them, say so in one short clause and then still answer from general knowledge, clearly marked as general knowledge — never reply with only "could not find".',
-                                    'If the question asks for a set/list/specification/multiple values, scan every snippet and include every matching value literally present. Do not invent anything.',
-                                    `${missingLine}`,
-                                    '</rewrite_instructions>',
-                                    `<question>${IntelligenceEngine.escapeXmlText(docQuestion)}</question>`,
-                                    '## RETRIEVED EXCERPTS FROM UPLOADED DOCUMENT',
-                                    docContextBlock,
-                                    'Output ONLY the corrected answer. No headings unless the question asks for a list.',
-                                ].join('\n');
-                                // Root-cause fix (2026-07-23): re-inject the custom mode's
-                                // own persona/behavioral instructions on the WTA doc-
-                                // grounded repair call (mirror of the manual-chat fix
-                                // in ipcHandlers.ts). Without this, any custom-mode
-                                // tone/scope/disclaimer is silently dropped on every
-                                // repair. Pure — only fires when a custom mode is
-                                // active, so non-doc-grounded/non-custom WTA paths
-                                // remain unchanged.
-                                let wtaRepairSystemPrompt: string | undefined;
-                                try {
-                                    const { appendCustomModeSystemPromptLayer } = require('./llm/documentGroundedPrompt');
-                                    const { isCustomMode } = require('./services/ModesManager');
-                                    const _activeModeRow = mm.getActiveMode?.();
-                                    wtaRepairSystemPrompt = appendCustomModeSystemPromptLayer({
-                                        baseSystemPrompt: HARD_SYSTEM_PROMPT,
-                                        modePromptSuffix: mm.getActiveModeSystemPromptSuffix?.(_activeModeRow?.id),
-                                        pinnedInstructions: mm.getActiveModePinnedInstructions?.(answerPlan.answerType, _activeModeRow?.id),
-                                        isActiveCustomMode: isCustomMode(_activeModeRow),
-                                    });
-                                } catch { wtaRepairSystemPrompt = undefined; }
-                                let repaired = '';
-                                try {
-                                    await raceStreamWithDeadline({
-                                        observe: secondaryStreamObserver('repair'),
-                                        stream: this.llmHelper.streamChat(
-                                            ...this.repairCallArgs(
-                                                whatToAnswerCancellationToken.signal,
-                                                repairPrompt,
-                                                whatToAnswerCancellationToken.signal,
-                                                wtaRepairSystemPrompt,
-                                                ['reference_files'],
-                                            )
-                                        ) as AsyncGenerator<string>,
-                                        firstUsefulDeadlineMs: this.repairFirstUsefulMs(7000, whatToAnswerCancellationToken.signal),
-                                        interTokenStallMs: LIVE_INTER_TOKEN_STALL_MS,
-                                        isUsefulYet: () => repaired.trim().length >= 5,
-                                        shouldAbort: () => repaired.length > 1800
-                                            || whatToAnswerCancellationToken.signal.aborted
-                                            || isWtaSuperseded(),
-                                        onToken: (tok: string) => { repaired += tok; },
-                                    });
-                                } catch { /* keep partial repaired */ }
-                                const repairedTrim = cleanAnswerArtifacts(repaired.trim());
-                                // Whole-answer artifact re-check (found 2026-07-19, see
-                                // isLeakedAnswerArtifact's doc comment): cleanAnswerArtifacts
-                                // only calls isLeakedSchemaStub internally, not the
-                                // leaked-tag-block/JSON-envelope guards — a regeneration can
-                                // reproduce either of those failure shapes too.
-                                // NON-REGRESSION LENGTH FLOOR (root-cause fix, 2026-07-23,
-                                // mirrors the same guard added to ipcHandlers.ts's manual-
-                                // chat regen path): a repair that is drastically shorter than
-                                // the pre-repair answer it's replacing is unlikely to be an
-                                // improvement, even when it technically passes the shape
-                                // validator (which has no notion of the ORIGINAL answer's
-                                // length/coverage). Only applies when the original had
-                                // substantial content worth protecting — a short/empty
-                                // original has nothing to regress from.
-                                const wtaOriginalForCompare = (fullAnswer || '').trim();
-                                const wtaRepairIsLengthDowngrade = wtaOriginalForCompare.length >= 150
-                                    && repairedTrim.length < wtaOriginalForCompare.length * 0.6;
-                                if (repairedTrim.length >= 5
-                                    && !isLeakedAnswerArtifact(repairedTrim)
-                                    && !completenessRegenFabricates(repairedTrim, docContextBlock)
-                                    && !wtaRepairIsLengthDowngrade
-                                    && validateDocumentGroundedAnswer({
-                                        question: docQuestion,
-                                        answer: repairedTrim,
-                                        retrievedBlock: docContextBlock,
-                                        answerType: answerPlan.answerType as DocumentQuestionShape,
-                                        hasOkfEvidence,
-                                    }).ok) {
-                                    fullAnswer = repairedTrim;
-                                    trace.mark('repair_used', { reason: 'doc_grounded_repair_applied', originalReason: firstCheck.reason });
-                                } else {
-                                    // Keep the original whenever the repair did not cleanly
-                                    // improve on it (2026-09-07). This branch used to fail
-                                    // closed to the canonical refusal for "unsupported"
-                                    // verdicts; see the kept-original note above for why a
-                                    // streamed answer now always outranks a canned line.
-                                    trace.mark('validation_completed', { reason: 'doc_grounded_repair_rejected_keep_original', originalReason: firstCheck.reason });
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (docGroundedValidationErr: any) {
-                console.warn('[IntelligenceEngine] document-grounded WTA validation skipped:', docGroundedValidationErr?.message || docGroundedValidationErr);
-            }
-
             // Phase 4/7: profile-OUTPUT safety net for the what-to-answer path. The
             // interview-copilot surface must NEVER answer a candidate question as
             // "Natively / an AI assistant", and must NEVER falsely refuse ("I can't
@@ -5680,15 +4717,7 @@ export class IntelligenceEngine extends EventEmitter {
                         // verbatim). The manual path (ipcHandlers.ts, same sanitizer)
                         // already has this exact `needsFallback` branch — mirrored here.
                         trace.mark('repair_used', { reason: 'candidate_sanitizer_needs_fallback', markers: sani.removedMarkers.length });
-                        if (documentGroundedCustomModeActive) {
-                            // Custom-Mode Source Isolation (2026-07-06): never fall back
-                            // to resume/JD prose in a document-grounded session — that
-                            // would inject candidate facts a contract forbids. Leave
-                            // fullAnswer as-is; the doc-grounded validators downstream
-                            // own this surface, not the profile sanitizer.
-                        } else {
-                            fullAnswer = "The model produced an invalid assistant-identity answer, so I won't guess from your profile. Please try again.";
-                        }
+                        fullAnswer = "The model produced an invalid assistant-identity answer, so I won't guess from your profile. Please try again.";
                     }
                 } catch (saniErr: any) {
                     console.warn('[IntelligenceEngine] candidate sanitizer skipped:', saniErr?.message);
@@ -5804,17 +4833,9 @@ export class IntelligenceEngine extends EventEmitter {
             // be able to fail a live turn.
             try {
                 const _silenced = IntelligenceEngine.isNonAnswerSentinel(fullAnswer);
-                let _modeTemplate = 'unknown';
-                try {
-                    // Local require, matching every other ModesManager use in this
-                    // file: the module is not statically imported here.
-                    const { ModesManager } = require('./services/ModesManager') as typeof import('./services/ModesManager');
-                    _modeTemplate = ModesManager.getInstance().getActiveMode?.()?.templateType ?? 'none';
-                } catch { /* mode unavailable — the outcome is still worth counting */ }
                 piTelemetry.emit('wta_turn_silence_outcome', {
                     silenced: _silenced,
                     surface: isSpeculative ? 'speculative' : 'manual',
-                    mode: _modeTemplate,
                     answerType: answerPlan?.answerType ?? 'none',
                     // Which mechanism produced the sentinel. 'prompted' is the
                     // model taking the escape hatch the mode prompt instructs;
@@ -5845,13 +4866,11 @@ export class IntelligenceEngine extends EventEmitter {
                 if (_shadowTurn) {
                     void recordShadowDecision({
                         turn: _shadowTurn,
-                        mode: this.getActiveModeId(),
                         channel: 'system',
                         history: this.session.getContext(120)
                             .filter((i) => i.role !== 'assistant')
                             .slice(-4)
                             .map((i) => `[${i.role === 'user' ? 'USER' : 'SYSTEM'}] ${i.text}`),
-                        modeHasReferenceFiles: Boolean((snapshotModeInfo as any)?.hasReferenceFiles),
                         legacyIntent: answerPlan?.answerType ?? 'none',
                         legacyConfidence: confidence,
                         liveWasSilent: IntelligenceEngine.isNonAnswerSentinel(fullAnswer),
@@ -6470,7 +5489,7 @@ export class IntelligenceEngine extends EventEmitter {
                 recordAttribution({
                     question: question || extractedQuestion?.latestQuestion || 'wta',
                     answer_type: answerPlan.answerType,
-                    mode: this.getActiveModeId?.() || 'what_to_answer',
+                    mode: 'what_to_answer',
                     surface: 'what_to_answer',
                     live_transcript_brain_used: isIntelligenceFlagEnabled('liveTranscriptBrain'),
                     live_transcript_brain_mode: isIntelligenceFlagEnabled('liveTranscriptBrain') ? 'shadow' : 'off',
@@ -6664,106 +5683,37 @@ export class IntelligenceEngine extends EventEmitter {
     // ── CONTEXT INTELLIGENCE V3 — shared adoption plumbing (Phase 6) ─────────
     //
     // One place that knows how to stand up the fail-closed retrieval port for
-    // the active mode. WTA and runManualAnswer previously each carried a copy of
+    // the V3 surfaces. WTA and runManualAnswer previously each carried a copy of
     // this block; a third copy for the proactive surfaces is where drift starts,
     // so all of them now call this.
-    private v3ModeRetrievalContext(): {
-        raw: string; modeUniqueId: string | null; modeName: string | null; meetingId: string | null;
-        attachedSourceCount: number;
-        attachedFileNames: string[];
-        profileSourceCount: number;
-        resolvedProfileSources: Array<{ role: string; id: string }>;
-        extraAllowedSourceTypes: string[];
+    //
+    // The port is the current meeting's transcript evidence only. (It used to
+    // be the active mode's reference files + optional profile hydration; the
+    // Modes system was removed and the turn policy hydrates no profile pools.)
+    private v3RetrievalContext(): {
+        meetingId: string | null;
         port: unknown; conversationWindow: (sec: number) => string;
     } | null {
         try {
-            const { createModeRetrievalPort, attachmentSourceTypeExtensions } = require('./context-intelligence/retrieval/mode-retrieval-port');
-            const { resolveModePolicy, isModeId, resolveModeIdOrWarn } = require('./context-intelligence/policies/mode-policy-registry');
-            const { ModesManager } = require('./services/ModesManager');
-            const _mm = ModesManager.getInstance();
-            const _mi = _mm.getActiveModeInfo?.() ?? null;
-            const _files = _mi?.id ? (_mm.getReferenceFiles?.(_mi.id) ?? []) : [];
-            const raw = (_mi as any)?.templateType ?? 'general';
-            // Announced, not silent — see resolveModeIdOrWarn (2026-08-09).
-            const _modeId = resolveModeIdOrWarn(_mi ? raw : null, 'engine/transcript-surface', { quietWhenAbsent: true });
-            const policy = resolveModePolicy(_modeId);
-            // Deep-test D10: custom/general modes gain the source types their own
-            // attachments evidence (candidate résumé → CANDIDATE_FILE, JD →
-            // JOB_DESCRIPTION). Same list feeds the bridge so plan and port agree.
-            const extraSourceTypes = attachmentSourceTypeExtensions(_modeId, _files);
-            const modePort = createModeRetrievalPort({
-                modesManager: _mm, modeInfo: _mi, files: _files,
-                rerankSurface: 'live',
-                // Types each file by shape against what this mode authorizes —
-                // a résumé is RESUME here and CANDIDATE_FILE in recruiting.
-                allowedSourceTypes: [...policy.allowedSourceTypes, ...extraSourceTypes],
-                tokenBudget: policy.contextBudget.evidenceTokens, userId: 'local',
-            });
-
-            // Profile Intelligence hydration (2026-07-31 source-routing fix):
-            // the active résumé/target JD are the PRIMARY pool for modes that
-            // opt in via policy.profileSources — mode attachments supplement,
-            // never gate. Same construction as the ipcHandlers manual-chat
-            // site; additive, so a failure degrades to attachments only.
-            let profilePort: unknown = null;
-            let profileSourceCount = 0;
-            let resolvedProfileSources: Array<{ role: string; id: string }> = [];
-            try {
-                if (policy.profileSources?.length) {
-                    const { collectV3ProfileSources } = require('./services/knowledge/v3ProfileSources');
-                    const collected = collectV3ProfileSources(this.llmHelper.getKnowledgeOrchestrator?.() ?? null);
-                    if (collected.docs.length) {
-                        const { createProfileRetrievalPort } = require('./context-intelligence/retrieval/profile-retrieval-port');
-                        profilePort = createProfileRetrievalPort({
-                            docs: collected.docs,
-                            allowedSourceTypes: policy.allowedSourceTypes,
-                            profileSources: policy.profileSources,
-                            userId: 'local',
-                        });
-                        if (profilePort) {
-                            profileSourceCount = collected.docs.length;
-                            resolvedProfileSources = collected.resolved;
-                        }
-                    }
-                }
-            } catch (profErr) {
-                // Additive, but NEVER silent: a broken collector is indistinguishable
-                // from "no profile" and reintroduces the upload-again defect (§22.1).
-                console.warn('[V3] profile hydration failed — continuing with mode attachments only:', (profErr as Error)?.message ?? profErr);
-            }
-
-            // Meeting evidence, when this turn is INSIDE a meeting and the mode
-            // authorizes transcripts. Without it a live meeting question found
-            // only reference files and disclosed a gap for something that had
-            // just been said aloud. Cross-meeting isolation is the scope
-            // filter's job, not this call site's (06 §4).
+            const { TURN_POLICY } = require('./context-intelligence/policies/answer-policy');
+            // Meeting evidence, when this turn is INSIDE a meeting. Cross-meeting
+            // isolation is the scope filter's job, not this call site's (06 §4).
             const meetingId = (this.session as any)?.getMeetingMetadata?.()?.id ?? null;
-            let port: unknown = modePort;
+            let port: unknown = undefined;
             try {
-                const { combineRetrievalPorts } = require('./context-intelligence/retrieval/meeting-retrieval-port');
-                const ports: unknown[] = [modePort, ...(profilePort ? [profilePort] : [])];
                 const retriever = this.ragRetrieverProvider?.();
-                if (retriever && meetingId && policy.allowedSourceTypes.includes('MEETING_TRANSCRIPT')) {
+                if (retriever && meetingId && TURN_POLICY.allowedSourceTypes.includes('MEETING_TRANSCRIPT')) {
                     const { createMeetingRetrievalPort } =
                         require('./context-intelligence/retrieval/meeting-retrieval-port');
-                    ports.push(createMeetingRetrievalPort({
+                    port = createMeetingRetrievalPort({
                         retriever, currentMeetingId: meetingId, userId: 'local',
-                        tokenBudget: policy.contextBudget.evidenceTokens,
-                    }));
+                        tokenBudget: TURN_POLICY.contextBudget.evidenceTokens,
+                    });
                 }
-                if (ports.length > 1) port = combineRetrievalPorts(ports as never[]);
-            } catch { /* meeting/profile combination is additive — mode port alone still answers */ }
+            } catch { /* meeting evidence is additive — the turn still answers without it */ }
 
             return {
-                raw,
-                modeUniqueId: (_mi as any)?.id ?? null,
-                modeName: (_mi as any)?.name ?? null,
                 meetingId,
-                attachedSourceCount: _files.length,
-                attachedFileNames: (_files as Array<{ fileName?: string }>).map((f) => f.fileName ?? '').filter(Boolean),
-                profileSourceCount,
-                resolvedProfileSources,
-                extraAllowedSourceTypes: extraSourceTypes,
                 port,
                 // Bounded live-transcript window for the composer's labelled
                 // "Conversation so far" section. This is NOT the §32.16 raw-blob
@@ -6827,7 +5777,7 @@ export class IntelligenceEngine extends EventEmitter {
             });
             if (!resolved.resolvedQuestion || resolved.requiresClarification || resolved.confidence < 0.6) return null;
 
-            const ctx = this.v3ModeRetrievalContext();
+            const ctx = this.v3RetrievalContext();
             if (!ctx) return null;
             const { buildV3Prompt } = require('./context-intelligence/orchestration/engine-bridge');
             const _v3 = await buildV3Prompt({
@@ -6839,14 +5789,6 @@ export class IntelligenceEngine extends EventEmitter {
                 // their traces separable from real assist turns.
                 pathTag: tag,
                 question: resolved.resolvedQuestion,
-                modeTemplateType: ctx.raw,
-                modeUniqueId: ctx.modeUniqueId,
-                modeName: ctx.modeName,
-                attachedSourceCount: ctx.attachedSourceCount,
-                attachedFileNames: ctx.attachedFileNames,
-                profileSourceCount: ctx.profileSourceCount,
-                resolvedProfileSources: ctx.resolvedProfileSources,
-                extraAllowedSourceTypes: ctx.extraAllowedSourceTypes as never[],
                 requestSequence: this.currentGenerationId,
                 scope: {
                     meetingId: ctx.meetingId ?? undefined,
@@ -6974,48 +5916,24 @@ export class IntelligenceEngine extends EventEmitter {
     }
 
     /**
-     * CONTEXT OS (Phase 11) — build the recap/follow-up TurnContextContract
-     * from the active mode's authority (the same SourceArbiter path every
-     * other surface uses). Returns null when Context OS is off for the
-     * recap/follow-up surface, on any error, or mid-boot — callers treat null
-     * as "legacy mode-blind behavior".
+     * CONTEXT OS (Phase 11) — build the recap/follow-up TurnContextContract.
+     * Returns null when Context OS is off for the recap/follow-up surface or on
+     * any error — callers treat null as legacy behavior.
      */
     private buildRecapFollowUpContract(
         surface: 'recap' | 'follow_up',
         question: string,
     ): import('./intelligence/context-os').TurnContextContract | null {
         try {
-            const { buildCustomModeExecutionContract } = require('./llm/customModeExecutionContract');
             const { buildTurnContractIfEnabled } = contextOsStatic;
-            const { ModesManager } = require('./services/ModesManager');
-            const modeInfo = ModesManager.getInstance().getActiveModeInfo?.() ?? null;
-            const docInfo = ModesManager.getInstance().getActiveModeDocumentGroundingInfo?.() ?? null;
             const hasProfile = Boolean((this.llmHelper.getKnowledgeOrchestrator?.() as any)?.activeResume?.structured_data);
-            const legacy = buildCustomModeExecutionContract({
-                question,
-                streamRoute: 'unknown',
-                modeId: modeInfo?.id ?? null,
-                modeUniqueId: modeInfo?.id ?? null,
-                answerType: 'follow_up_answer',
-                isCustomMode: modeInfo?.isCustom === true,
-                isDocGroundedCustomModeActive: docInfo?.documentGroundedCustomModeActive === true,
-                hasReferenceFiles: Boolean(docInfo?.hasReferenceFiles),
-                hasCustomPrompt: Boolean(docInfo?.hasCustomPrompt),
-                hasLiveTranscript: true,
-                hasProfileFacts: hasProfile,
-                hasMeetingRag: false,
-                hasLongTermMemory: false,
-                persistedSourceAuthority: docInfo?.sourceContract?.sourceAuthority ?? null,
-            });
             return buildTurnContractIfEnabled({
                 surface,
                 question,
-                activeModeId: modeInfo?.id ?? null,
-                activeModeName: modeInfo?.name ?? null,
-                sourceAuthority: legacy.sourceAuthority,
+                sourceAuthority: null,
                 answerType: 'follow_up_answer',
                 plannerVoicePerspective: 'assistant_explanation',
-                hasReferenceFiles: Boolean(docInfo?.hasReferenceFiles),
+                hasReferenceFiles: false,
                 hasProfileFacts: hasProfile,
                 hasLiveTranscript: true,
             });
@@ -7268,12 +6186,10 @@ export class IntelligenceEngine extends EventEmitter {
                 return null;
             }
 
-            const activeModeInfo = this.getActiveModeInfo();
             const answerPlan = planAnswer({
                 question,
                 source: 'manual_input',
                 speakerPerspective: 'user',
-                activeMode: activeModeInfo,
             });
 
             // CONTEXT INTELLIGENCE V3 — legacy trace emission (Layer C).
@@ -7281,7 +6197,7 @@ export class IntelligenceEngine extends EventEmitter {
             // This path constructs NO source authority: no canonical turn, no
             // turn contract, no evidence pack. It passes a raw formatted-context
             // blob straight to the model. The trace therefore records
-            // groundingPolicy/modePolicyVersion as absent rather than
+            // groundingPolicy/policyVersion as absent rather than
             // substituting a plausible default — that absence IS the finding
             // (investigation report F2), and a default would hide it.
             try {
@@ -7292,7 +6208,6 @@ export class IntelligenceEngine extends EventEmitter {
                     scope: { userId: 'local', meetingId: (this.session as any)?.getMeetingMetadata?.()?.id ?? undefined },
                     originalQuestion: question,
                     resolvedQuestion: question,
-                    modeId: (activeModeInfo as any)?.templateType ?? undefined,
                     // groundingPolicy deliberately omitted — there is none.
                     authorizedSources: [],
                     retrievalPath: 'GROUNDED',
@@ -7313,7 +6228,7 @@ export class IntelligenceEngine extends EventEmitter {
                     const { buildV3Prompt } = require('./context-intelligence/orchestration/engine-bridge');
                     // Phase 6: this adoption originally passed NO retrieval port —
                     // the decision layer was live but BLIND. Shared plumbing now.
-                    const _ctx = this.v3ModeRetrievalContext();
+                    const _ctx = this.v3RetrievalContext();
                     if (!_ctx) return null;
                     return await buildV3Prompt({
                         surface: 'manual-chat',
@@ -7324,12 +6239,6 @@ export class IntelligenceEngine extends EventEmitter {
                         // both recorded legacyPath 'v3-manual-chat').
                         pathTag: 'engine',
                         question,
-                        modeTemplateType: _ctx.raw,
-                        modeUniqueId: _ctx.modeUniqueId,
-                        modeName: _ctx.modeName,
-                        attachedSourceCount: _ctx.attachedSourceCount,
-                        profileSourceCount: _ctx.profileSourceCount,
-                        resolvedProfileSources: _ctx.resolvedProfileSources,
                         requestSequence: this.currentGenerationId,
                         // T7 (2026-08-28): `sessionId` was MISSING here while both
                         // sibling call sites (:5517 and the WTA snapshot) set it
@@ -7358,16 +6267,7 @@ export class IntelligenceEngine extends EventEmitter {
                 // and the raw context blob are both bypassed.
                 answer = await this.answerLLM.generate(_v3.user, undefined, answerPlan, _v3.system);
             } else {
-                // R5 (2026-08-12, review finding): the broad flag stripped the
-                // live transcript from this fallback for template-seeded modes
-                // that get NO doc-grounding benefit in exchange (the plan is not
-                // doc-shaped, no doc retrieval or validation runs) — a visibly
-                // context-blind answer. Strip only under real doc enforcement:
-                // an explicit strict contract, or a doc mode with actual files.
-                const _docEnforced = (activeModeInfo as any)?.strictDocumentGroundedActive === true
-                    || (activeModeInfo?.documentGroundedCustomModeActive === true
-                        && Boolean((activeModeInfo as any)?.hasReferenceFiles));
-                const context = _docEnforced || isCodingAnswerType(answerPlan.answerType)
+                const context = isCodingAnswerType(answerPlan.answerType)
                     ? undefined
                     : this.session.getFormattedContext(120);
                 answer = await this.answerLLM.generate(question, context, answerPlan);
@@ -7606,11 +6506,6 @@ export class IntelligenceEngine extends EventEmitter {
     }
 
     /**
-     * The ModesManager active-mode TYPE id ('general'/'sales'/'technical-interview'/…)
-     * for live session-memory routing. Read defensively (dynamic require avoids a
-     * load-time cycle); returns 'general' when unavailable. Never throws.
-     */
-    /**
      * Does the interaction router say this turn needs no response?
      *
      * Returns false unless it is confidently sure. Every uncertainty resolves
@@ -7666,26 +6561,14 @@ export class IntelligenceEngine extends EventEmitter {
                 .slice(-4)
                 .map((i) => `[${i.role === 'user' ? 'USER' : 'SYSTEM'}] ${i.text}`);
 
-            const modeId = this.getActiveModeId();
-            let hasFiles = false;
-            try {
-                const { ModesManager } = require('./services/ModesManager') as typeof import('./services/ModesManager');
-                // getActiveModeInfo() carries hasReferenceFiles; the raw Mode row from
-                // getActiveMode() never did, so the router's [files] feature was
-                // permanently "no" until 2026-09-05.
-                hasFiles = Boolean(ModesManager.getInstance().getActiveModeInfo?.()?.hasReferenceFiles);
-            } catch { /* absent ModesManager means no files, which is the safe reading */ }
-
             const pred = await router.classify({
                 turn,
-                mode: modeId,
                 // The speculative path is driven by the other party on system
-                // audio. The router was trained with the channel as a feature
-                // and Recruiting inverts who the user is, so this must be the
-                // real channel rather than an assumption that mic is the user.
+                // audio. The router was trained with the channel as a feature,
+                // so this must be the real channel rather than an assumption
+                // that mic is the user.
                 channel: 'system',
                 history,
-                modeHasReferenceFiles: hasFiles,
             });
 
             // No opinion. Generate, as before.
@@ -7700,7 +6583,6 @@ export class IntelligenceEngine extends EventEmitter {
                 // without a count of consultations is not a rate, and the rate
                 // is what says whether the router is worth its latency.
                 piTelemetry.emit('router_precheck_decision', {
-                    mode: modeId,
                     needs_response: pred.needs_response,
                     dialogue_act: pred.dialogue_act,
                     confidence: Number(conf.toFixed(3)),
@@ -7716,26 +6598,6 @@ export class IntelligenceEngine extends EventEmitter {
             // Every failure generates. See the header.
             return false;
         }
-    }
-
-    private getActiveModeId(): string {
-        try {
-            const { ModesManager } = require('./services/ModesManager') as typeof import('./services/ModesManager');
-            return ModesManager.getInstance().getActiveMode()?.templateType || 'general';
-        } catch { return 'general'; }
-    }
-
-    /**
-     * The active mode INFO for the answer planner's mode prior (PI v3, W1).
-     * Cached inside ModesManager (invalidate-on-write), read defensively the
-     * same way as getActiveModeId. Returns null when unavailable — planAnswer
-     * treats null as "no prior" (mode-blind behavior).
-     */
-    private getActiveModeInfo(): ActiveModeInfo | null {
-        try {
-            const { ModesManager } = require('./services/ModesManager') as typeof import('./services/ModesManager');
-            return ModesManager.getInstance().getActiveModeInfo();
-        } catch { return null; }
     }
 
     getActiveMode(): IntelligenceMode {

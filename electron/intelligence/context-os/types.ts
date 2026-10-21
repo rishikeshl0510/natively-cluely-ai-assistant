@@ -176,9 +176,6 @@ export interface TurnContextContract {
   turnId: string;
   surface: TurnSurface;
 
-  activeModeId: string | null;
-  activeModeName?: string | null;
-
   answerShape: AnswerShape;
   sourceOwner: SourceOwner;
   requestedProperty: RequestedProperty;

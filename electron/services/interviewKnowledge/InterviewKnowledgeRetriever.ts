@@ -26,7 +26,7 @@ import { DatabaseManager } from '../../db/DatabaseManager';
 import { VectorStore } from '../../rag/VectorStore';
 import type { EmbeddingPipeline } from '../../rag/EmbeddingPipeline';
 import { ModeHybridRetriever } from '../modes/ModeHybridRetriever';
-import type { ModeReferenceFile } from '../ModesManager';
+import type { ModeReferenceFile } from '../modes/ModeHybridRetriever';
 import { extractSafeDocumentText } from '../SafeDocumentTextExtractor';
 import type { KnowledgeDocType } from './docTypeAffinity';
 export type { KnowledgeDocType } from './docTypeAffinity';
@@ -257,11 +257,42 @@ export class InterviewKnowledgeRetriever {
         `).run(id);
     }
 
+    /**
+     * Short "name + notes" string for the active collection, for
+     * agenticRetrieve.ts's Jev reranker (jevRerankChunks's collectionContext
+     * param) — so a reranked chunk is judged relevant WITHIN this specific
+     * company/interview, not generically. Null when no collection is active
+     * (today's flat, unfiled behavior) — callers must treat that as "no
+     * extra context to add," not an error.
+     */
+    public getActiveCollectionContext(): string | null {
+        const id = this.getActiveCollectionId();
+        if (!id) return null;
+        const collection = this.listCollections().find((c) => c.id === id);
+        if (!collection) return null;
+        const parts = [collection.name];
+        if (collection.interviewerName) parts.push(`interviewer: ${collection.interviewerName}`);
+        if (collection.contextNotes) parts.push(collection.contextNotes);
+        return parts.join(' — ');
+    }
+
     public getStatus(id: string): { status: string; chunkCount: number } {
         const retriever = this.ensureHybridRetriever();
         if (!retriever) return { status: 'pending', chunkCount: 0 };
         const s = retriever.getFileIndexStatus(id);
         return { status: s.status, chunkCount: s.chunkCount };
+    }
+
+    /**
+     * Move an EXISTING doc into a different collection (or to Unfiled, with
+     * `null`) — previously only settable at creation time (addText/addFile's
+     * own `collectionId` param), so a doc uploaded before a company existed,
+     * or filed under the wrong one, had no way to be retagged short of
+     * delete-and-re-add. Content/chunks/vectors are untouched — only the
+     * grouping changes, so no re-index is needed.
+     */
+    public setDocCollection(id: string, collectionId: string | null): void {
+        this.getDb().prepare('UPDATE interview_knowledge_docs SET collection_id = ? WHERE id = ?').run(collectionId, id);
     }
 
     public delete(id: string): void {

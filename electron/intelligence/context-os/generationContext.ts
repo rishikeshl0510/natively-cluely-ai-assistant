@@ -18,19 +18,14 @@ import { parseModeSnippets } from './EvidenceOrchestrator';
 import { textCanProveProperty } from './requestedProperty';
 import { renderContractForPrompt, renderEvidenceUseRule, renderEvidencePackWithManifest } from './promptRenderer';
 
-export interface ContextOsModeSnapshot {
-  modeId: string | null;
-  modeName: string | null;
-  sourceAuthority: string;
-}
-
 export interface ContextOsGenerationContext {
   contract: TurnContextContract;
   /** Immutable user question. Provider packets must never be reused as this value. */
   turnQuestion?: string;
   /** The pack governing THIS generation. May be built lazily from the retrieved block. */
   evidencePack: EvidencePack | null;
-  modeSnapshot: ContextOsModeSnapshot;
+  /** The turn's source authority, carried for the final-prompt validator / traces. */
+  sourceAuthority: string;
   /** Whether the typed pack should REPLACE the legacy factual block in the prompt. */
   govern: boolean;
   /**
@@ -79,7 +74,7 @@ export function buildDocumentEvidencePackFromBlock(
     return {
       evidenceId: `${contract.turnId}:doc:${s.idx}`,
       sourceKind: 'mode_reference_chunk' as const,
-      sourceId: s.sourceId ?? contract.activeModeId ?? 'active-mode',
+      sourceId: s.sourceId ?? 'active-mode',
       sourceOwner: 'reference_files' as const,
       authority: 'evidence' as const,
       trustLevel: 'user_uploaded',

@@ -3,8 +3,6 @@ import type { ExtractedQuestion } from './transcriptQuestionExtractor';
 import { CODING_CONTRACT, CODING_CONTRACT_IMPL, CODING_VERIFICATION_INSTRUCTION } from './codingContract';
 import { detectAnswerStyle, type AnswerStyle } from './answerStyle';
 import { classifyTargetSpeakability, classifyShortBand, shortBandTargetWords, HARD_MAX_WORDS, SPOKEN_FULL_MAX_WORDS } from './speakability';
-import { applyModeFallback, type ActiveModeInfo } from './modeProfiles';
-import { classifyDocumentQuestionShape } from './documentGroundedPrompt';
 import { includesPlannerTerm } from '../services/modes/retrievalTextMatch';
 // Classification regex tables (PR #427 §1.3) — moved verbatim to a sibling
 // module to cut this file down; imported under identical names so no
@@ -102,6 +100,32 @@ export type AnswerType =
   // "how's its backend?") — grounded in loaded project metadata, no overclaim.
   | 'project_about_answer';
 
+/**
+ * Runtime mirror of the AnswerType union above (2026-10-21) — a TS union has
+ * no runtime form, and planAnswer's Jev override needs to validate an
+ * external string against the real set before trusting it as an AnswerType.
+ * Previously only existed duplicated inside a test file's own
+ * ALL_ANSWER_TYPES with a length-drift guard
+ * (HistoryGrantExhaustiveness2026_07_25.test.mjs) — this is now the one
+ * place that list lives; keep both in sync if AnswerType gains/loses a
+ * member (that test's own guard will fail loudly if they drift).
+ */
+export const ANSWER_TYPE_VALUES: readonly AnswerType[] = [
+  'identity_answer', 'profile_fact_answer', 'project_answer', 'skills_answer',
+  'skill_experience_answer', 'experience_answer', 'jd_fit_answer', 'gap_analysis_answer',
+  'jd_summary_answer', 'jd_requirements_answer', 'jd_fact_answer',
+  'resume_jd_fit_answer', 'resume_jd_gap_answer', 'resume_jd_intro_answer',
+  'behavioral_interview_answer', 'project_followup_answer',
+  'coding_question_answer', 'dsa_question_answer', 'technical_concept_answer',
+  'system_design_answer', 'debugging_question_answer',
+  'negotiation_answer', 'sales_answer', 'product_candidate_mix_answer',
+  'lecture_answer', 'definitional_answer', 'list_answer', 'exact_numeric_answer',
+  'document_structure_answer', 'document_absent_fact_refusal', 'document_followup_answer',
+  'follow_up_answer', 'unknown_answer', 'general_meeting_answer',
+  'project_link_answer', 'source_code_evidence_answer', 'ethical_usage_answer',
+  'project_about_answer',
+];
+
 export type AnswerSource = 'manual_input' | 'what_to_answer' | 'transcript' | 'system';
 export type SpeakerPerspective = 'candidate' | 'interviewer' | 'user' | 'assistant' | 'unknown';
 export type OutputPerspective = 'first_person_candidate' | 'second_person_user' | 'assistant_explanation';
@@ -184,35 +208,6 @@ export interface AnswerPlan {
   answerStyle: AnswerStyle;
   /** Soft spoken-length target in seconds (0 = no explicit constraint). */
   answerStyleTargetSeconds: number;
-  /** BROAD doc-grounded flag — true for every template-seeded doc mode, files
-   *  or not. Isolation consumers (contextRoute layer suppression,
-   *  conversationHistoryPolicy, candidate-profile drop) key on THIS, per the
-   *  ModesManager Defect C doctrine: isolation is cheap and stays wide.
-   *  R9 (2026-08-12): #446 briefly repurposed this field to strict-preferred,
-   *  silently turning plan-level isolation OFF for broad-not-strict modes. */
-  documentGroundedCustomModeActive?: boolean;
-  /** STRICT-preferred doc grounding (explicit strictness when the snapshot
-   *  carries it; broad fallback for legacy callers). Prompt-refusal semantics
-   *  (the grounding policyLine) key on THIS — a refusal instruction is only
-   *  honest for a genuinely bounded universe. */
-  strictDocumentGroundedActive?: boolean;
-  /** The engine's `docGroundedEnforcementActive` (R1): explicit strict contract
-   *  OR a doc-grounded mode with at least one real file. Everything that tells
-   *  the model (or the validator) to answer FROM documents keys on THIS, so the
-   *  prompt, the routing, the forced retrieval and the post-stream validator
-   *  cannot disagree about whether a turn is document-grounded. */
-  docGroundedEnforcementActive?: boolean;
-  /** STRICT on the AUTHORITY ALONE — `activeMode.strictDocumentGroundedActive`
-   *  verbatim, with no files check folded in. Deliberately separate from
-   *  `strictDocumentGroundedActive` above (which falls back to the broad flag
-   *  for legacy callers) because the refusal gate needs the un-fallen-back
-   *  value: strictDocumentGroundedFromContract returns true for
-   *  `reference_files_only` before anything is uploaded. */
-  documentGroundedStrict?: boolean;
-  /** Whether the active mode actually has at least one reference file. Paired
-   *  with `documentGroundedStrict` so the prompt can distinguish "bounded
-   *  universe exists" from "authority says documents, but there are none". */
-  documentGroundedFilesPresent?: boolean;
 }
 
 export interface PlanAnswerInput {
@@ -225,12 +220,17 @@ export interface PlanAnswerInput {
   hasJobDescription?: boolean;
   hasNegotiationContext?: boolean;
   /**
-   * PI v3 (W1): the active ModesManager mode, used as a routing PRIOR on the
-   * classification FALLTHROUGH only (modeProfiles.applyModeFallback). Explicit
-   * answer-type signals always win; the mode never relaxes a forbidden layer.
-   * Optional — absent keeps the mode-blind behavior byte-for-byte.
+   * A pre-computed classification from Jev (electron/intelligence/autoAnswer/
+   * JevGate.ts's jevClassifyAnswerType, 2026-10-21, user: "replace properly").
+   * When present and a RECOGNIZED AnswerType, this IS the answerType —
+   * planAnswer skips its own regex cascade entirely rather than running both
+   * and picking one. Absent/unrecognized -> the regex cascade runs exactly
+   * as before. The regex is the fallback, not deleted: it is what still
+   * fires when Jev is unconfigured, times out, or is unsure, and it is what
+   * `ethical_usage_answer` (the safety-decline route) falls back to if Jev
+   * ever misses it.
    */
-  activeMode?: ActiveModeInfo | null;
+  jevAnswerType?: string | null;
 }
 
 // Derives from the single canonical CODING_CONTRACT (codingContract.ts) so the
@@ -893,88 +893,30 @@ const classifyStandaloneFragment = (text: string): AnswerType | null => {
   return null;
 };
 
-const templateFor = (answerType: AnswerType): string => {
-  switch (answerType) {
-    case 'dsa_question_answer':
-      return CODING_TEMPLATE;
-    case 'coding_question_answer':
-      return CODING_IMPL_TEMPLATE;
-    case 'behavioral_interview_answer':
-    case 'experience_answer':
-      return BEHAVIORAL_TEMPLATE;
-    case 'project_answer':
-      // Phase 3: dedicated project structure (NOT behavioral STAR).
-      return PROJECT_TEMPLATE;
-    case 'project_followup_answer':
-      // Phase 5: concise first-person drill-in on the resolved project.
-      return PROJECT_FOLLOWUP_TEMPLATE;
-    case 'jd_fit_answer':
-      return JD_FIT_TEMPLATE;
-    case 'gap_analysis_answer':
-      return GAP_ANALYSIS_TEMPLATE;
-    case 'jd_summary_answer':
-      return JD_SUMMARY_TEMPLATE;
-    case 'jd_requirements_answer':
-      return JD_REQUIREMENTS_TEMPLATE;
-    case 'jd_fact_answer':
-      return JD_FACT_TEMPLATE;
-    case 'resume_jd_fit_answer':
-      return RESUME_JD_FIT_TEMPLATE;
-    case 'resume_jd_gap_answer':
-      return RESUME_JD_GAP_TEMPLATE;
-    case 'resume_jd_intro_answer':
-      return RESUME_JD_INTRO_TEMPLATE;
-    case 'negotiation_answer':
-      return NEGOTIATION_TEMPLATE;
-    case 'system_design_answer':
-      return SYSTEM_DESIGN_TEMPLATE;
-    case 'debugging_question_answer':
-      return DEBUGGING_TEMPLATE;
-    case 'technical_concept_answer':
-      // Generic technical explanation — no profile, no persona, and a SHORT spoken
-      // interview answer (not a tutorial). spoken-answer-quality sprint 2026-06-15.
-      return TECHNICAL_CONCEPT_TEMPLATE;
-    case 'identity_answer':
-    case 'profile_fact_answer':
-    case 'skills_answer':
-    case 'skill_experience_answer':
-      return SKILL_RATING_TEMPLATE;
-    case 'sales_answer':
-    case 'product_candidate_mix_answer':
-      return SALES_TEMPLATE;
-    case 'lecture_answer':
-      return GENERAL_TEMPLATE;
-    case 'definitional_answer':
-      return DOCUMENT_DEFINITION_TEMPLATE;
-    case 'list_answer':
-      return DOCUMENT_LIST_TEMPLATE;
-    case 'exact_numeric_answer':
-      return DOCUMENT_NUMERIC_TEMPLATE;
-    case 'document_structure_answer':
-      return DOCUMENT_STRUCTURE_TEMPLATE;
-    case 'document_absent_fact_refusal':
-      return DOCUMENT_ABSENT_FACT_TEMPLATE;
-    case 'document_followup_answer':
-      return DOCUMENT_FOLLOWUP_TEMPLATE;
-    case 'ethical_usage_answer':
-      return ETHICAL_USAGE_TEMPLATE;
-    case 'project_link_answer':
-      return PROJECT_LINK_TEMPLATE;
-    case 'source_code_evidence_answer':
-      return SOURCE_CODE_EVIDENCE_TEMPLATE;
-    case 'project_about_answer':
-      return PRODUCT_ABOUT_TEMPLATE;
-    default:
-      return GENERAL_TEMPLATE;
-  }
-};
+/**
+ * REMOVED (2026-10-21, user: "I should have skills that I upload that should
+ * determine consistently how answers should be sent"). This used to be a
+ * ~40-case switch picking a hardcoded per-category response template. Answer-
+ * shape guidance now comes SOLELY from a matched skill's own prompt block
+ * (SkillsManager.buildPromptBlock via matchSkillByAnswerType, injected at the
+ * IntelligenceEngine.ts/ipcHandlers.ts call sites) — never from an auto-
+ * selected template. A turn with no matching skill gets no extra shape
+ * instruction at all; the general prompt contract is the floor.
+ *
+ * The individual TEMPLATE_* constants this switch used to return are left in
+ * place above (unreferenced, harmless — noUnusedLocals is off in this
+ * project) rather than deleted in this same pass, since several share
+ * sub-dependencies (CODING_CONTRACT, CODING_CONTRACT_IMPL) with code outside
+ * this function that was not separately audited here.
+ */
+const templateFor = (_answerType: AnswerType): string => '';
 
 // Exported (Phase 6 Slice 2, context-rebuild, 2026-07-25) so the exhaustiveness
 // test for isLayerAllowed's fail-closed prior_assistant_responses rule
 // (contextRoute.ts) can iterate every real AnswerType directly instead of
 // reverse-engineering a question per type. Pure, deterministic, no behavior
 // change from exporting.
-export const requiredLayersFor = (answerType: AnswerType, documentGroundedCustomModeActive = false): ContextLayer[] => {
+export const requiredLayersFor = (answerType: AnswerType): ContextLayer[] => {
   switch (answerType) {
     case 'identity_answer':
       return ['stable_identity', 'resume'];
@@ -1033,17 +975,6 @@ export const requiredLayersFor = (answerType: AnswerType, documentGroundedCustom
     case 'document_followup_answer':
       return ['live_transcript', 'screen_context', 'reference_files', 'active_mode'];
     case 'follow_up_answer':
-      // Document-grounded custom mode (audit 2026-06-27): drop
-      // `prior_assistant_responses` from the follow-up layer. A wrong prior
-      // assistant answer about the uploaded material would otherwise become
-      // truth on the next follow-up via `live_transcript`. The transcript
-      // layer is preserved so pronoun resolution ("that", "it") still works,
-      // but factual claims must come from the document, not from a
-      // previously-emitted answer. Non-document-grounded follow-ups keep
-      // the original layer set so chat-style continuity is preserved.
-      if (documentGroundedCustomModeActive) {
-        return ['live_transcript', 'active_mode'];
-      }
       return ['live_transcript', 'prior_assistant_responses', 'active_mode'];
     case 'project_about_answer':
       // Grounded in the loaded project metadata (résumé projects) + custom context
@@ -1525,43 +1456,6 @@ export const planAnswer = (input: PlanAnswerInput): AnswerPlan => {
     .replace(/\b(that|this|your|our|their|my)\s+stack\b/g, '$1 techstack')
     .replace(/\b(chose|choose|chosen|choosing|pick|picked|picking|selected|select|use|used|using|went with|decided? on)\s+the\s+stack\b/g, '$1 the techstack');
   const extractedType = input.extractedQuestion?.questionType;
-  // Defect C split: prefer the EXPLICIT strictness flag when the snapshot
-  // carries it (live snapshots always do since 2026-08-12); fall back to the
-  // broad flag only for older callers/tests that never pass strict. Keying
-  // doc-shape routing and layer suppression on the broad flag ran the strict
-  // pipeline for stock template-seeded modes with zero files.
-  const documentGroundedCustomModeActive =
-    (input.activeMode?.strictDocumentGroundedActive ?? input.activeMode?.documentGroundedCustomModeActive) === true;
-  // R9: the raw broad flag, for the PLAN FIELD isolation consumers read.
-  const broadDocumentGroundedActive = input.activeMode?.documentGroundedCustomModeActive === true;
-  // 2026-08-13: the SAME predicate IntelligenceEngine calls
-  // `docGroundedEnforcementActive` (R1) — an explicit strict contract, or any
-  // doc-grounded mode with at least one real file.
-  //
-  // It exists here because the four gates that decide "this turn answers from
-  // documents" had drifted apart, and a template-seeded mode the user uploaded
-  // a file into fell through the crack: origin stays 'default_new_mode' so
-  // strict is false, but files exist so enforcement is true. Measured on main:
-  //
-  //   forced retrieval  routed doc-shape  grounding line  validator
-  //   lecture   true        true (fallback)     FALSE        true
-  //   team_meet true        FALSE               FALSE        false
-  //
-  // The lecture row is the dangerous one: the model is handed a document
-  // context block and then graded by the post-stream zero-fabrication
-  // validator, while its prompt never told it to ground anything — judged on a
-  // rule it was never given. The team_meet row is R1's own stated goal
-  // (restore the validator for seeded modes WITH files) going unmet, because
-  // the validator also requires a doc-shaped answerType that routing never
-  // produced.
-  //
-  // Fileless modes are unaffected (enforcement is false without files), so
-  // this cannot reopen the 2026-08-05 Bug 001 refusals. Isolation is untouched
-  // and stays authority-only on `broadDocumentGroundedActive`.
-  const docGroundedEnforcementActive = input.activeMode?.strictDocumentGroundedActive === true
-    || (broadDocumentGroundedActive && input.activeMode?.hasReferenceFiles === true);
-  const explicitDocumentModeCodingAsk = /\b(write|implement|code|coding interview|dsa|dry run|time complexity|space complexity|big[-\s]?o|algorithm(?:ic)?|solution code|source code)\b/i.test(text);
-  const explicitDocumentModeProfileAsk = /\b(resume|cv|profile|job description|\bjd\b|career|work experience|candidate profile|my background|your background|my projects?|your projects?|my skills?|your skills?)\b/i.test(text);
 
   let answerType: AnswerType = 'general_meeting_answer';
 
@@ -2041,25 +1935,19 @@ export const planAnswer = (input: PlanAnswerInput): AnswerPlan => {
     // intended jd_fit_answer route for a JD-comparison question).
     const fb = classifyUnmatchedFallback(textNoTechStack, input);
     answerType = fb;
-    // MODE PRIOR (PI v3, W1): nothing explicit matched AND the profile-aware
-    // fallback landed on a floor type (unknown/general). In a sales call that
-    // ambiguous turn is a sales question; in a lecture it's about the material.
-    // applyModeFallback rewrites ONLY unknown_answer/general_meeting_answer —
-    // a candidate-directed fallback (profile type from classifyUnmatchedFallback)
-    // or any explicitly-matched type above is never touched, so every leak
-    // invariant (coding/identity/negotiation routing) is preserved.
-    answerType = applyModeFallback(answerType, true, input.source, input.activeMode);
   }
 
-  if (docGroundedEnforcementActive && !explicitDocumentModeCodingAsk && !explicitDocumentModeProfileAsk) {
-    // A user-created document-grounded custom mode makes uploaded/reference files
-    // the primary source. Do not let generic coding/profile heuristics steal normal
-    // seminar/thesis questions into contracts that forbid reference_files. Within
-    // that safe document lane, preserve the QUESTION SHAPE so retrieval/packing and
-    // validators can prefer definitions, lists, exact values, absent-fact refusals,
-    // and follow-up referents instead of collapsing every turn to lecture_answer.
-    const docShape = classifyDocumentQuestionShape(question, input.extractedQuestion?.isFollowUp ? input.extractedQuestion?.followUpTarget || 'prior' : undefined);
-    answerType = docShape === 'broad_overview' ? 'lecture_answer' : docShape;
+  // Jev override (2026-10-21, user: "replace properly" — jevClassifyAnswerType
+  // in JevGate.ts). The regex cascade above still RUNS unconditionally (it may
+  // set other local state downstream relies on, and costs nothing — pure
+  // string matching), but its OWN answerType result is replaced here whenever
+  // the caller supplied a recognized Jev classification. Validated against
+  // ANSWER_TYPE_VALUES rather than trusted blindly — JevGate.ts deliberately
+  // has no import of this file (same "no dependency on the consumer" choice
+  // skillMatcher.ts documents), so an unrecognized string here just falls
+  // through to the regex result instead of corrupting `answerType`'s type.
+  if (input.jevAnswerType && (ANSWER_TYPE_VALUES as readonly string[]).includes(input.jevAnswerType)) {
+    answerType = input.jevAnswerType as AnswerType;
   }
 
   const speakerPerspective = input.speakerPerspective
@@ -2140,7 +2028,7 @@ export const planAnswer = (input: PlanAnswerInput): AnswerPlan => {
     voicePerspective,
     profileContextPolicy,
     resolvedEntity,
-    requiredContextLayers: requiredLayersFor(answerType, documentGroundedCustomModeActive),
+    requiredContextLayers: requiredLayersFor(answerType),
     forbiddenContextLayers: forbiddenLayersFor(answerType),
     responseTemplate: templateFor(answerType),
     maxFirstUsefulTokenMs: latencyMs,
@@ -2152,17 +2040,6 @@ export const planAnswer = (input: PlanAnswerInput): AnswerPlan => {
     confidence: Math.max(input.intentResult?.confidence || input.extractedQuestion?.confidence || 0.7, 0),
     answerStyle: detectAnswerStyle(question).style,
     answerStyleTargetSeconds: detectAnswerStyle(question).targetSeconds,
-    documentGroundedCustomModeActive: broadDocumentGroundedActive,
-    strictDocumentGroundedActive: documentGroundedCustomModeActive,
-    docGroundedEnforcementActive,
-    // Kept as two separate facts rather than one pre-combined boolean. The
-    // refusal gate needs BOTH, and the two previous attempts at this each
-    // failed by collapsing them: keying on strict alone let a fileless
-    // `reference_files_only` mode refuse against material the user never
-    // provided; keying on enforcement alone made a template-seeded mode refuse
-    // even though its retrieval was never forced.
-    documentGroundedStrict: input.activeMode?.strictDocumentGroundedActive === true,
-    documentGroundedFilesPresent: input.activeMode?.hasReferenceFiles === true,
   };
 };
 
@@ -2294,39 +2171,7 @@ export const formatAnswerPlanForPrompt = (plan: AnswerPlan, includeVerificationS
         // sales sessions (manual regression 2026-06-12).
         ? 'Speak in the FIRST PERSON as the product\'s seller/representative ("our product", "we"). Never identify as an AI assistant.'
         : 'Answer in a neutral, explanatory voice. Do not roleplay as the candidate.';
-  // R9: the grounding/refusal instruction keys on STRICT-preferred — telling
-  // the model to refuse outside "the uploaded material" is only honest when a
-  // bounded universe exists; the broad flag put that line into every
-  // template-seeded fileless mode's prompt.
-  // 2026-08-13: keyed on ENFORCEMENT, so the instruction the model receives
-  // matches the retrieval and validation it is actually subject to. Older
-  // plans that predate the field fall back to the previous behaviour.
-  // 2026-08-16: the doc-grounding policy line additionally requires FILES.
-  //
-  // R1 (`docGroundedEnforcementActive`) is what sets forceDocumentGrounding on
-  // the retrieval call (LLMHelper.ts:2299, IntelligenceEngine.ts:1179), so
-  // wherever it is true the model really is answering over retrieved documents
-  // and the honesty mandate is honest — that is the F9 dissolution, pinned by
-  // F9PurposeHonestyUnderR1_2026_08_15.
-  //
-  // But enforcement is ALSO true on the authority alone:
-  // strictDocumentGroundedFromContract returns true for `reference_files_only`
-  // before anything is uploaded, and its hasReferenceFiles check guards only the
-  // reference_files_primary/_plus_transcript branch. A mode with nothing
-  // uploaded — or whose last file was deleted — was therefore told to say the
-  // answer "is not in the uploaded material" when there was no uploaded material
-  // to be absent from. Requiring files closes exactly that hole and nothing else.
-  //
-  // Plans predating documentGroundedFilesPresent keep the old predicate.
-  const _docEnforcement = (plan.docGroundedEnforcementActive
-    ?? plan.strictDocumentGroundedActive ?? plan.documentGroundedCustomModeActive) === true;
-  const _docPolicyActive = plan.documentGroundedFilesPresent === undefined
-    ? _docEnforcement
-    : (_docEnforcement && plan.documentGroundedFilesPresent === true);
-
-  const policyLine = _docPolicyActive
-    ? 'Ground every concrete claim in the uploaded/reference files for this custom mode. If the answer is not supported by the uploaded material, say plainly that the requested information is not in the uploaded material. Do not reconstruct it from general knowledge, prior assistant answers, profile, resume, JD, or persona context.'
-    : plan.profileContextPolicy === 'required'
+  const policyLine = plan.profileContextPolicy === 'required'
       ? 'Ground every concrete claim in the provided profile facts. Never invent names, numbers, metrics, companies, or technologies that are not in those facts.'
       : plan.profileContextPolicy === 'forbidden'
         ? 'Do NOT use or reference the resume, JD, projects, or any personal profile context. Answer from general knowledge only.'

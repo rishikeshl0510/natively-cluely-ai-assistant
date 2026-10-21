@@ -17,10 +17,11 @@
 // tuning from nothing.
 
 import { rewriteQueryForRetry } from '../../context-intelligence/retrieval/query-rewrite';
+import { jevRerankChunks } from '../../intelligence/autoAnswer/JevGate';
 import { computeEvidenceCoverage, type EvidenceCoverage } from '../../llm/documentGroundedPrompt';
 import { wordsOf } from '../modes/lexicalTokens';
 import type { ModeHybridRetriever, ModeRetrievedChunk } from '../modes/ModeHybridRetriever';
-import type { ModeReferenceFile } from '../ModesManager';
+import type { ModeReferenceFile } from '../modes/ModeHybridRetriever';
 import { inferDocTypeAffinity, type KnowledgeDocType } from './docTypeAffinity';
 
 /** Coverage is "weak enough to justify one more retrieval" below this answerability score, OR whenever computeEvidenceCoverage itself says shouldRefuse. */
@@ -51,9 +52,22 @@ export interface AgenticRetrieveParams {
      * didn't exist.
      */
     docTypeById?: Map<string, KnowledgeDocType>;
+    /**
+     * When present, every chunk set this function returns is reranked by Jev
+     * (electron/intelligence/autoAnswer/JevGate.ts's jevRerankChunks) before
+     * being formatted — a SEPARATE pass from ModeHybridRetriever's own
+     * `allowRerank` (left `false` at every call site below, unchanged; that
+     * flag protects the LOCAL cross-encoder's cold-start cost specifically,
+     * which Jev as a pure network call never has). Absent/unconfigured ->
+     * zero behavior change, chunks stay in the hybrid retriever's own order.
+     */
+    jevApiKey?: string;
+    /** Prepended to the rerank query so Jev judges relevance within this company/interview's own context — e.g. the active KnowledgeCollection's name + notes. */
+    collectionContext?: string | null;
     /** Test-only injection points — production callers should never set these; both default to the real, imported implementations. */
     coverageFn?: typeof computeEvidenceCoverage;
     rewriteFn?: typeof rewriteQueryForRetry;
+    jevRerankFn?: typeof jevRerankChunks;
 }
 
 export interface AgenticRetrieveResult {
@@ -95,12 +109,46 @@ function keywordOnlyQuery(question: string): string | null {
     return joined.trim() || null;
 }
 
+/**
+ * Reorder `chunks` by Jev's relevance ranking when a key is configured;
+ * returns them UNCHANGED (same order, same array) on any failure, no key,
+ * or an empty set — never throws, never reduces the evidence, only reorders
+ * it. Coverage is computed over the joined block regardless of order, so
+ * this never needs a coverage recompute — only formattedContext changes.
+ */
+async function maybeJevRerank(
+    chunks: ModeRetrievedChunk[],
+    question: string,
+    apiKey: string | undefined,
+    collectionContext: string | null | undefined,
+    rerankFn: typeof jevRerankChunks,
+): Promise<ModeRetrievedChunk[]> {
+    if (!apiKey || chunks.length < 2) return chunks;
+    try {
+        const { ranked } = await rerankFn({
+            apiKey,
+            query: question,
+            collectionContext,
+            candidates: chunks.map((c) => ({ id: `${c.sourceId}:${c.chunkIndex}`, text: c.text })),
+        });
+        if (!ranked) return chunks;
+        const byId = new Map(chunks.map((c) => [`${c.sourceId}:${c.chunkIndex}`, c]));
+        const reordered = ranked.map((r) => byId.get(r.id)).filter((c): c is ModeRetrievedChunk => Boolean(c));
+        // Same all-or-nothing discipline as jevRerankChunks itself — a
+        // partial map-back (an id mismatch) must not silently drop chunks.
+        return reordered.length === chunks.length ? reordered : chunks;
+    } catch {
+        return chunks; // reranking is a refinement, never a reason to fail the turn
+    }
+}
+
 export async function retrieveWithAgenticLoop(params: AgenticRetrieveParams): Promise<AgenticRetrieveResult> {
     const {
         question, files, retriever, maxRounds = 2, deadlineMs, tokenBudget, topK,
-        docTypeById,
+        docTypeById, jevApiKey, collectionContext,
         coverageFn = computeEvidenceCoverage,
         rewriteFn = rewriteQueryForRetry,
+        jevRerankFn = jevRerankChunks,
     } = params;
     const startedAt = Date.now();
     const remainingMs = (): number | null => (deadlineMs == null ? null : deadlineMs - (Date.now() - startedAt));
@@ -138,11 +186,18 @@ export async function retrieveWithAgenticLoop(params: AgenticRetrieveParams): Pr
                 });
                 _stage(`docType-affinity fast path DONE (chunks=${fastResult.chunks.length})`);
                 if (fastResult.chunks.length > 0) {
+                    // Coverage is order-independent (computed over the joined
+                    // block), so it's checked BEFORE reranking — no point
+                    // paying for a Jev call on a candidate set about to be
+                    // discarded for weak coverage anyway.
                     const fastCoverage = coverageFn({ question, retrievedBlock: chunksToRetrievedBlock(fastResult.chunks) });
                     if (!fastCoverage.shouldRefuse && fastCoverage.topAnswerability >= WEAK_COVERAGE_ANSWERABILITY_FLOOR) {
+                        _stage('docType-affinity jev rerank START');
+                        const rerankedChunks = await maybeJevRerank(fastResult.chunks, question, jevApiKey, collectionContext, jevRerankFn);
+                        _stage('docType-affinity jev rerank DONE');
                         return {
-                            formattedContext: chunksToRetrievedBlock(fastResult.chunks),
-                            chunks: fastResult.chunks,
+                            formattedContext: chunksToRetrievedBlock(rerankedChunks),
+                            chunks: rerankedChunks,
                             coverage: fastCoverage,
                             rounds: 0,
                             resolvedByDocTypeAffinity: Array.from(affinity),
@@ -176,6 +231,7 @@ export async function retrieveWithAgenticLoop(params: AgenticRetrieveParams): Pr
     const hasBudgetForRetry = remaining == null || remaining >= MIN_MS_TO_ATTEMPT_RETRY;
 
     if (!coverageIsWeak || maxRounds < 2 || !hasBudgetForRetry) {
+        chunks = await maybeJevRerank(chunks, question, jevApiKey, collectionContext, jevRerankFn);
         return { formattedContext: chunksToRetrievedBlock(chunks), chunks, coverage, rounds: 1 };
     }
 
@@ -187,6 +243,7 @@ export async function retrieveWithAgenticLoop(params: AgenticRetrieveParams): Pr
     const rewrite = rewriteFn(question, alreadyCovered);
     const retryQuery = rewrite?.query ?? keywordOnlyQuery(question);
     if (!retryQuery) {
+        chunks = await maybeJevRerank(chunks, question, jevApiKey, collectionContext, jevRerankFn);
         return { formattedContext: chunksToRetrievedBlock(chunks), chunks, coverage, rounds: 1 };
     }
 
@@ -209,6 +266,7 @@ export async function retrieveWithAgenticLoop(params: AgenticRetrieveParams): Pr
         coverage = chunks.length > 0
             ? coverageFn({ question, retrievedBlock: chunksToRetrievedBlock(chunks) })
             : coverage;
+        chunks = await maybeJevRerank(chunks, question, jevApiKey, collectionContext, jevRerankFn);
         return {
             formattedContext: chunksToRetrievedBlock(chunks),
             chunks,
@@ -219,6 +277,7 @@ export async function retrieveWithAgenticLoop(params: AgenticRetrieveParams): Pr
     } catch (e) {
         // A failed retry must not discard round 1's evidence.
         console.warn('[agenticRetrieve] round 2 retrieval failed, keeping round 1 evidence:', e instanceof Error ? e.message : e);
+        chunks = await maybeJevRerank(chunks, question, jevApiKey, collectionContext, jevRerankFn);
         return { formattedContext: chunksToRetrievedBlock(chunks), chunks, coverage, rounds: 1 };
     }
 }

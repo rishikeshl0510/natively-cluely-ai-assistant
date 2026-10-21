@@ -1,9 +1,9 @@
 // src/components/settings/KnowledgeDocsPanel.tsx
 //
 // Free-tier "Interview Knowledge" settings panel (docs/specs/oss-knowledge-rag-spec.md).
-// Deliberately its own file — NOT ModesSettings.tsx (that one's the premium
-// stub, see electron/services/interviewKnowledge/InterviewKnowledgeRetriever.ts's
-// header for why) and NOT ProfileIntelligenceSettings.tsx. Every IPC call here
+// Deliberately its own file (see
+// electron/services/interviewKnowledge/InterviewKnowledgeRetriever.ts's
+// header for why) — NOT ProfileIntelligenceSettings.tsx. Every IPC call here
 // goes through knowledge-doc:*/knowledge-collection:* channels, which are
 // grep-tested to never call isProOrTrialActive()
 // (electron/services/interviewKnowledge/__tests__/InterviewKnowledgeIpcFree.test.mjs).
@@ -15,7 +15,7 @@
 // new uploads land.
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Building2, ChevronDown, FileText, FolderOpen, Loader2, Plus, Trash2, Upload } from 'lucide-react';
+import { Building2, ChevronDown, FileText, FolderOpen, Loader2, Pencil, Plus, Trash2, Upload } from 'lucide-react';
 import { useT } from '../../i18n';
 
 interface KnowledgeDoc {
@@ -82,12 +82,38 @@ export const KnowledgeDocsPanel: React.FC = () => {
     const [pasteText, setPasteText] = useState('');
     const [busy, setBusy] = useState(false);
     const [notice, setNotice] = useState<string | null>(null);
-    const [showNewCompany, setShowNewCompany] = useState(false);
+    // 'closed' | 'create' | 'edit' — ONE form serves both (reworked 2026-10-21:
+    // the old version only ever created, so renaming/updating an existing
+    // company's interviewer or notes had no path in this UI at all, even
+    // though the backend IPC (knowledgeCollectionUpdate) already supported it).
+    const [companyFormMode, setCompanyFormMode] = useState<'closed' | 'create' | 'edit'>('closed');
+    const [editingCompanyId, setEditingCompanyId] = useState<string | null>(null);
     const [newCompanyName, setNewCompanyName] = useState('');
     const [newInterviewer, setNewInterviewer] = useState('');
     const [newNotes, setNewNotes] = useState('');
+    // Interviewer/notes start collapsed — most companies are created with
+    // just a name, and showing three stacked fields up front (one tiny
+    // modal-less form, read as "really bad" before this rework) added
+    // friction to the common case for no benefit.
+    const [showCompanyDetails, setShowCompanyDetails] = useState(false);
     const [showPicker, setShowPicker] = useState(false);
+    // The "add document" box used to be a big, always-open form (Title +
+    // Paste text + Type + three buttons) sitting permanently between the
+    // company picker and the doc list — most of the time nobody is adding
+    // anything right then. Collapsed by default now; file/folder upload are
+    // one click with NO form to open at all (the easy path asked for), and
+    // only the paste-text flow (which genuinely needs fields) expands this.
+    const [showPasteForm, setShowPasteForm] = useState(false);
     const [pasteDocType, setPasteDocType] = useState<'other' | 'resume' | 'company' | 'interviewer' | 'role'>('other');
+    // Which company's docs the LIST shows — separate from `activeId` (the
+    // retrieval scope new uploads land in and answers search by default).
+    // Previously these were the same state, which meant the only way to see
+    // a company's documents was to make it the active one first, and there
+    // was no way to see everything at once. undefined = All companies
+    // (default, matches knowledgeDocList()'s own "no arg = every doc").
+    const [docFilterId, setDocFilterId] = useState<string | null | undefined>(undefined);
+    const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(new Set());
+    const [bulkDeletingDocs, setBulkDeletingDocs] = useState(false);
 
     const flashNotice = (text: string) => {
         setNotice(text);
@@ -101,7 +127,7 @@ export const KnowledgeDocsPanel: React.FC = () => {
         } catch { /* best-effort */ }
     }, []);
 
-    const refreshDocs = useCallback(async (collectionId: string | null) => {
+    const refreshDocs = useCallback(async (collectionId: string | null | undefined) => {
         try {
             const res = await window.electronAPI.knowledgeDocList(collectionId);
             if (res?.success) setDocs(res.docs);
@@ -120,7 +146,9 @@ export const KnowledgeDocsPanel: React.FC = () => {
         })();
     }, [refreshCollections]);
 
-    useEffect(() => { void refreshDocs(activeId); }, [activeId, refreshDocs]);
+    useEffect(() => { void refreshDocs(docFilterId); }, [docFilterId, refreshDocs]);
+    // Selection is meaningless once the visible list changes underneath it.
+    useEffect(() => { setSelectedDocIds(new Set()); }, [docFilterId]);
 
     const onSelectCompany = useCallback(async (id: string | null) => {
         setActiveId(id);
@@ -128,10 +156,54 @@ export const KnowledgeDocsPanel: React.FC = () => {
         try { await window.electronAPI.knowledgeCollectionSetActive(id); } catch { /* best-effort */ }
     }, []);
 
-    const onCreateCompany = useCallback(async () => {
+    const closeCompanyForm = useCallback(() => {
+        setCompanyFormMode('closed');
+        setEditingCompanyId(null);
+        setNewCompanyName(''); setNewInterviewer(''); setNewNotes('');
+        setShowCompanyDetails(false);
+    }, []);
+
+    const startCreateCompany = useCallback(() => {
+        setShowPicker(false);
+        setEditingCompanyId(null);
+        setNewCompanyName(''); setNewInterviewer(''); setNewNotes('');
+        setShowCompanyDetails(false);
+        setCompanyFormMode('create');
+    }, []);
+
+    const startEditCompany = useCallback((c: KnowledgeCollection) => {
+        setShowPicker(false);
+        setEditingCompanyId(c.id);
+        setNewCompanyName(c.name);
+        setNewInterviewer(c.interviewerName || '');
+        setNewNotes(c.contextNotes || '');
+        // Prefilled fields should be visible immediately in edit mode — a
+        // company being edited specifically to add/change those details
+        // must not open with them hidden behind a toggle.
+        setShowCompanyDetails(Boolean(c.interviewerName || c.contextNotes));
+        setCompanyFormMode('edit');
+    }, []);
+
+    // ONE save path for both create and edit — same fields, same validation,
+    // only the IPC call and post-save step differ.
+    const onSaveCompany = useCallback(async () => {
         if (!newCompanyName.trim()) return;
         setBusy(true);
         try {
+            if (companyFormMode === 'edit' && editingCompanyId) {
+                const res = await window.electronAPI.knowledgeCollectionUpdate(editingCompanyId, {
+                    name: newCompanyName,
+                    interviewerName: newInterviewer || null,
+                    contextNotes: newNotes || null,
+                });
+                if (res?.success) {
+                    await refreshCollections();
+                    closeCompanyForm();
+                } else {
+                    flashNotice(res?.error || t('Could not update company.'));
+                }
+                return;
+            }
             const res = await window.electronAPI.knowledgeCollectionCreate({
                 name: newCompanyName,
                 interviewerName: newInterviewer || undefined,
@@ -140,13 +212,12 @@ export const KnowledgeDocsPanel: React.FC = () => {
             if (res?.success && res.collection) {
                 await refreshCollections();
                 await onSelectCompany(res.collection.id);
-                setNewCompanyName(''); setNewInterviewer(''); setNewNotes('');
-                setShowNewCompany(false);
+                closeCompanyForm();
             } else {
                 flashNotice(res?.error || t('Could not create company.'));
             }
         } finally { setBusy(false); }
-    }, [newCompanyName, newInterviewer, newNotes, refreshCollections, onSelectCompany, t]);
+    }, [companyFormMode, editingCompanyId, newCompanyName, newInterviewer, newNotes, refreshCollections, onSelectCompany, closeCompanyForm, t]);
 
     const onDeleteCompany = useCallback(async (id: string) => {
         setBusy(true);
@@ -154,9 +225,9 @@ export const KnowledgeDocsPanel: React.FC = () => {
             await window.electronAPI.knowledgeCollectionDelete(id);
             await refreshCollections();
             if (activeId === id) await onSelectCompany(null);
-            else await refreshDocs(activeId);
+            else await refreshDocs(docFilterId);
         } finally { setBusy(false); }
-    }, [activeId, refreshCollections, refreshDocs, onSelectCompany]);
+    }, [activeId, docFilterId, refreshCollections, refreshDocs, onSelectCompany]);
 
     const onAddPaste = useCallback(async () => {
         if (!pasteText.trim()) return;
@@ -166,42 +237,84 @@ export const KnowledgeDocsPanel: React.FC = () => {
             if (res?.success) {
                 setPasteTitle('');
                 setPasteText('');
-                await refreshDocs(activeId);
+                setShowPasteForm(false);
+                await refreshDocs(docFilterId);
             } else {
                 flashNotice(res?.error || t('Could not add text.'));
             }
         } finally { setBusy(false); }
-    }, [pasteTitle, pasteText, activeId, pasteDocType, refreshDocs, t]);
+    }, [pasteTitle, pasteText, activeId, docFilterId, pasteDocType, refreshDocs, t]);
 
     const onAddFile = useCallback(async () => {
         setBusy(true);
         try {
             const res = await window.electronAPI.knowledgeDocAddFile({ collectionId: activeId, docType: pasteDocType });
-            if (res?.success) await refreshDocs(activeId);
+            if (res?.success) await refreshDocs(docFilterId);
             else if (!res?.cancelled) flashNotice(res?.error || t('Could not add file.'));
         } finally { setBusy(false); }
-    }, [activeId, pasteDocType, refreshDocs, t]);
+    }, [activeId, docFilterId, pasteDocType, refreshDocs, t]);
 
     const onAddFolder = useCallback(async () => {
         setBusy(true);
         try {
             const res = await window.electronAPI.knowledgeDocAddFolder({ collectionId: activeId });
             if (res?.success) {
-                await refreshDocs(activeId);
+                await refreshDocs(docFilterId);
                 flashNotice(t('Added {added}, skipped {skipped}.').replace('{added}', String(res.added ?? 0)).replace('{skipped}', String(res.skipped ?? 0)));
             } else if (!res?.cancelled) {
                 flashNotice(res?.error || t('Could not scan folder.'));
             }
         } finally { setBusy(false); }
-    }, [activeId, refreshDocs, t]);
+    }, [activeId, docFilterId, refreshDocs, t]);
 
     const onDelete = useCallback(async (id: string) => {
         setBusy(true);
         try {
             await window.electronAPI.knowledgeDocDelete(id);
-            await refreshDocs(activeId);
+            await refreshDocs(docFilterId);
         } finally { setBusy(false); }
-    }, [activeId, refreshDocs]);
+    }, [docFilterId, refreshDocs]);
+
+    // Bulk delete — select several docs (any company, if the filter is "All")
+    // and remove them in one confirm instead of one Trash click at a time.
+    const toggleDocSelected = useCallback((id: string) => {
+        setSelectedDocIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(id)) next.delete(id); else next.add(id);
+            return next;
+        });
+    }, []);
+
+    const onBulkDeleteDocs = useCallback(async () => {
+        if (selectedDocIds.size === 0) return;
+        setBulkDeletingDocs(true);
+        try {
+            const ids = Array.from(selectedDocIds);
+            const results = await Promise.all(ids.map((id) => window.electronAPI.knowledgeDocDelete(id)));
+            const failed = results.filter((r) => !r?.success).length;
+            setSelectedDocIds(new Set());
+            await refreshDocs(docFilterId);
+            if (failed > 0) flashNotice(t('{failed} of {total} could not be deleted.').replace('{failed}', String(failed)).replace('{total}', String(ids.length)));
+        } finally { setBulkDeletingDocs(false); }
+    }, [selectedDocIds, docFilterId, refreshDocs, t]);
+
+    // Retag an EXISTING doc to a different company (or Unfiled). Previously
+    // a doc's company could only be set at upload time — moving one meant
+    // deleting and re-adding it, losing its indexing progress for no reason.
+    const onMoveDoc = useCallback(async (docId: string, collectionId: string | null) => {
+        setBusy(true);
+        try {
+            const res = await window.electronAPI.knowledgeDocSetCollection(docId, collectionId);
+            if (res?.success) {
+                // The doc just left the list scoped to the CURRENTLY active
+                // company (or arrived from elsewhere) — refresh against
+                // whatever is active now, not a stale local splice.
+                await refreshDocs(docFilterId);
+            } else {
+                flashNotice(res?.error || t('Could not move document.'));
+            }
+        } finally { setBusy(false); }
+    }, [docFilterId, refreshDocs, t]);
 
     const activeCompany = collections.find((c) => c.id === activeId) || null;
 
@@ -216,55 +329,69 @@ export const KnowledgeDocsPanel: React.FC = () => {
 
             {/* Company picker */}
             <section className="rounded-xl border border-border-subtle bg-bg-item-surface p-4 space-y-3">
-                <div className="relative">
+                <div className="flex items-center gap-2">
+                    <div className="relative min-w-0 flex-1">
+                        <button
+                            type="button"
+                            onClick={() => setShowPicker((v) => !v)}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg-input px-3 py-2 text-xs text-text-primary"
+                        >
+                            <span className="flex min-w-0 items-center gap-2">
+                                <Building2 size={13} className="shrink-0 text-text-tertiary" />
+                                <span className="truncate">{activeCompany ? activeCompany.name : t('Unfiled')}</span>
+                            </span>
+                            <ChevronDown size={13} className="shrink-0 text-text-tertiary" />
+                        </button>
+                        {showPicker ? (
+                            <div className="absolute z-10 mt-1 w-full rounded-lg border border-border-subtle bg-bg-item-surface p-1 shadow-lg">
+                                <button
+                                    type="button"
+                                    onClick={() => onSelectCompany(null)}
+                                    className={`block w-full rounded-md px-2.5 py-1.5 text-left text-xs hover:bg-bg-item-active ${activeId === null ? 'text-accent-primary' : 'text-text-primary'}`}
+                                >
+                                    {t('Unfiled')}
+                                </button>
+                                {collections.map((c) => (
+                                    <div key={c.id} className="flex items-center justify-between gap-1 rounded-md hover:bg-bg-item-active">
+                                        <button
+                                            type="button"
+                                            onClick={() => onSelectCompany(c.id)}
+                                            className={`flex-1 truncate px-2.5 py-1.5 text-left text-xs ${activeId === c.id ? 'text-accent-primary' : 'text-text-primary'}`}
+                                        >
+                                            {c.name}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => startEditCompany(c)}
+                                            aria-label={t('Edit company')}
+                                            className="shrink-0 rounded p-1 text-text-tertiary hover:text-text-primary"
+                                        >
+                                            <Pencil size={12} />
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => onDeleteCompany(c.id)}
+                                            aria-label={t('Delete company')}
+                                            className="shrink-0 rounded p-1 mr-1 text-text-tertiary hover:text-red-400"
+                                        >
+                                            <Trash2 size={12} />
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        ) : null}
+                    </div>
+                    {/* A SECOND, always-visible way in (not just buried inside
+                        the open dropdown) — creating a company is common
+                        enough on first use that it should not require
+                        opening the picker first to discover it exists. */}
                     <button
                         type="button"
-                        onClick={() => setShowPicker((v) => !v)}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg-input px-3 py-2 text-xs text-text-primary"
+                        onClick={startCreateCompany}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border-subtle bg-bg-input px-3 py-2 text-xs font-medium text-accent-primary hover:bg-bg-item-active"
                     >
-                        <span className="flex min-w-0 items-center gap-2">
-                            <Building2 size={13} className="shrink-0 text-text-tertiary" />
-                            <span className="truncate">{activeCompany ? activeCompany.name : t('Unfiled')}</span>
-                        </span>
-                        <ChevronDown size={13} className="shrink-0 text-text-tertiary" />
+                        <Plus size={13} /> {t('New company')}
                     </button>
-                    {showPicker ? (
-                        <div className="absolute z-10 mt-1 w-full rounded-lg border border-border-subtle bg-bg-item-surface p-1 shadow-lg">
-                            <button
-                                type="button"
-                                onClick={() => onSelectCompany(null)}
-                                className={`block w-full rounded-md px-2.5 py-1.5 text-left text-xs hover:bg-bg-item-active ${activeId === null ? 'text-accent-primary' : 'text-text-primary'}`}
-                            >
-                                {t('Unfiled')}
-                            </button>
-                            {collections.map((c) => (
-                                <div key={c.id} className="flex items-center justify-between gap-1 rounded-md hover:bg-bg-item-active">
-                                    <button
-                                        type="button"
-                                        onClick={() => onSelectCompany(c.id)}
-                                        className={`flex-1 truncate px-2.5 py-1.5 text-left text-xs ${activeId === c.id ? 'text-accent-primary' : 'text-text-primary'}`}
-                                    >
-                                        {c.name}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => onDeleteCompany(c.id)}
-                                        aria-label={t('Delete company')}
-                                        className="shrink-0 rounded p-1 mr-1 text-text-tertiary hover:text-red-400"
-                                    >
-                                        <Trash2 size={12} />
-                                    </button>
-                                </div>
-                            ))}
-                            <button
-                                type="button"
-                                onClick={() => { setShowPicker(false); setShowNewCompany(true); }}
-                                className="flex w-full items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-xs text-accent-primary hover:bg-bg-item-active"
-                            >
-                                <Plus size={12} /> {t('New company')}
-                            </button>
-                        </div>
-                    ) : null}
                 </div>
 
                 {activeCompany?.interviewerName || activeCompany?.contextNotes ? (
@@ -274,29 +401,47 @@ export const KnowledgeDocsPanel: React.FC = () => {
                     </div>
                 ) : null}
 
-                {showNewCompany ? (
-                    <div className="space-y-2 rounded-lg border border-border-subtle bg-bg-main/40 p-3">
+                {companyFormMode !== 'closed' ? (
+                    <div className="space-y-2.5 rounded-lg border border-accent-primary/40 bg-bg-main/40 p-3">
+                        <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-semibold text-text-primary">
+                                {companyFormMode === 'edit' ? t('Edit company') : t('New company')}
+                            </span>
+                        </div>
                         <input
                             type="text" value={newCompanyName} onChange={(e) => setNewCompanyName(e.target.value)}
                             placeholder={t('Company name')}
+                            autoFocus
                             className="w-full rounded-md border border-border-subtle bg-bg-input px-2.5 py-1.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary"
                         />
-                        <input
-                            type="text" value={newInterviewer} onChange={(e) => setNewInterviewer(e.target.value)}
-                            placeholder={t('Interviewer name (optional)')}
-                            className="w-full rounded-md border border-border-subtle bg-bg-input px-2.5 py-1.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary"
-                        />
-                        <textarea
-                            value={newNotes} onChange={(e) => setNewNotes(e.target.value)} rows={2}
-                            placeholder={t('Interview context notes (optional)')}
-                            className="w-full rounded-md border border-border-subtle bg-bg-input px-2.5 py-1.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary resize-y"
-                        />
-                        <div className="flex gap-2">
-                            <button type="button" disabled={busy || !newCompanyName.trim()} onClick={onCreateCompany}
-                                className="rounded-md bg-accent-primary px-3 py-1.5 text-[11px] font-medium text-white disabled:opacity-50">
-                                {t('Create')}
+                        {showCompanyDetails ? (
+                            <>
+                                <input
+                                    type="text" value={newInterviewer} onChange={(e) => setNewInterviewer(e.target.value)}
+                                    placeholder={t('Interviewer name (optional)')}
+                                    className="w-full rounded-md border border-border-subtle bg-bg-input px-2.5 py-1.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary"
+                                />
+                                <textarea
+                                    value={newNotes} onChange={(e) => setNewNotes(e.target.value)} rows={2}
+                                    placeholder={t('Interview context notes (optional)')}
+                                    className="w-full rounded-md border border-border-subtle bg-bg-input px-2.5 py-1.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary resize-y"
+                                />
+                            </>
+                        ) : (
+                            <button
+                                type="button"
+                                onClick={() => setShowCompanyDetails(true)}
+                                className="text-[11px] text-accent-primary hover:underline"
+                            >
+                                + {t('Add interviewer & notes (optional)')}
                             </button>
-                            <button type="button" onClick={() => setShowNewCompany(false)}
+                        )}
+                        <div className="flex gap-2 pt-0.5">
+                            <button type="button" disabled={busy || !newCompanyName.trim()} onClick={onSaveCompany}
+                                className="rounded-md bg-accent-primary px-3 py-1.5 text-[11px] font-medium text-white disabled:opacity-50">
+                                {companyFormMode === 'edit' ? t('Save') : t('Create')}
+                            </button>
+                            <button type="button" onClick={closeCompanyForm}
                                 className="rounded-md border border-border-subtle px-3 py-1.5 text-[11px] font-medium text-text-secondary">
                                 {t('Cancel')}
                             </button>
@@ -305,77 +450,146 @@ export const KnowledgeDocsPanel: React.FC = () => {
                 ) : null}
             </section>
 
-            <section className="rounded-xl border border-border-subtle bg-bg-item-surface p-5 space-y-3">
-                <label className="block space-y-1">
-                    <span className="text-[10px] font-medium uppercase tracking-wide text-text-secondary">{t('Title')}</span>
-                    <input
-                        type="text"
-                        value={pasteTitle}
-                        onChange={(e) => setPasteTitle(e.target.value)}
-                        placeholder={t('e.g. Resume, Job Description')}
-                        className="w-full rounded-lg border border-border-subtle bg-bg-input px-3 py-2 text-xs text-text-primary transition-colors focus:outline-none focus:border-accent-primary"
-                    />
-                </label>
-                <label className="block space-y-1">
-                    <span className="text-[10px] font-medium uppercase tracking-wide text-text-secondary">{t('Paste text')}</span>
-                    <textarea
-                        value={pasteText}
-                        onChange={(e) => setPasteText(e.target.value)}
-                        rows={5}
-                        placeholder={t('Paste your resume, job description, or notes here…')}
-                        className="w-full rounded-lg border border-border-subtle bg-bg-input px-3 py-2 text-xs text-text-primary transition-colors focus:outline-none focus:border-accent-primary resize-y"
-                    />
-                </label>
-                <label className="block space-y-1">
-                    <span className="text-[10px] font-medium uppercase tracking-wide text-text-secondary">{t('Type')}</span>
-                    <select
-                        value={pasteDocType}
-                        onChange={(e) => setPasteDocType(e.target.value as typeof pasteDocType)}
-                        className="w-full rounded-lg border border-border-subtle bg-bg-input px-3 py-2 text-xs text-text-primary transition-colors focus:outline-none focus:border-accent-primary"
-                    >
-                        <option value="other">{t('Other / General')}</option>
-                        <option value="resume">{t('Resume')}</option>
-                        <option value="company">{t('Company info')}</option>
-                        <option value="interviewer">{t('Interviewer notes')}</option>
-                        <option value="role">{t('Role / Job description')}</option>
-                    </select>
-                    <span className="block text-[10px] text-text-tertiary">
-                        {t('Helps answers pull from the right document when a question is clearly about the company, the role, or the interviewer.')}
-                    </span>
-                </label>
-                <div className="flex flex-wrap items-center gap-2">
-                    <button
-                        type="button"
-                        disabled={busy || !pasteText.trim()}
-                        onClick={onAddPaste}
-                        className="rounded-md bg-accent-primary px-3 py-1.5 text-[11px] font-medium text-white transition-colors disabled:opacity-50"
-                    >
-                        {t('Add text')}
-                    </button>
-                    <button
-                        type="button"
-                        disabled={busy}
-                        onClick={onAddFile}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-input px-3 py-1.5 text-[11px] font-medium text-text-secondary transition-colors hover:text-text-primary disabled:opacity-50"
-                    >
-                        <Upload size={12} /> {t('Add file')}
-                    </button>
-                    <button
-                        type="button"
-                        disabled={busy}
-                        onClick={onAddFolder}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-input px-3 py-1.5 text-[11px] font-medium text-text-secondary transition-colors hover:text-text-primary disabled:opacity-50"
-                    >
-                        <FolderOpen size={12} /> {t('Add folder')}
-                    </button>
-                    {notice ? <span className="text-[10px] text-text-tertiary">{notice}</span> : null}
-                </div>
+            {/* Collapsed by default (2026-10-21 rework) — this used to be a big,
+                permanently-open form sitting between the picker and the doc
+                list even when nobody was adding anything. File/folder upload
+                are now one click each with no form to open first; only the
+                paste-text flow (which genuinely needs a title/type) expands
+                anything. */}
+            <section className="rounded-xl border border-border-subtle bg-bg-item-surface p-4">
+                {!showPasteForm ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                        <button
+                            type="button"
+                            disabled={busy}
+                            onClick={onAddFile}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-accent-primary px-3 py-1.5 text-[11px] font-medium text-white transition-colors disabled:opacity-50"
+                        >
+                            <Upload size={12} /> {t('Add file')}
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy}
+                            onClick={onAddFolder}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-input px-3 py-1.5 text-[11px] font-medium text-text-secondary transition-colors hover:text-text-primary disabled:opacity-50"
+                        >
+                            <FolderOpen size={12} /> {t('Add folder')}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setShowPasteForm(true)}
+                            className="text-[11px] text-accent-primary hover:underline"
+                        >
+                            {t('or paste text')}
+                        </button>
+                        {notice ? <span className="text-[10px] text-text-tertiary">{notice}</span> : null}
+                    </div>
+                ) : (
+                    <div className="space-y-3">
+                        <label className="block space-y-1">
+                            <span className="text-[10px] font-medium uppercase tracking-wide text-text-secondary">{t('Title')}</span>
+                            <input
+                                type="text"
+                                value={pasteTitle}
+                                onChange={(e) => setPasteTitle(e.target.value)}
+                                placeholder={t('e.g. Resume, Job Description')}
+                                autoFocus
+                                className="w-full rounded-lg border border-border-subtle bg-bg-input px-3 py-2 text-xs text-text-primary transition-colors focus:outline-none focus:border-accent-primary"
+                            />
+                        </label>
+                        <label className="block space-y-1">
+                            <span className="text-[10px] font-medium uppercase tracking-wide text-text-secondary">{t('Paste text')}</span>
+                            <textarea
+                                value={pasteText}
+                                onChange={(e) => setPasteText(e.target.value)}
+                                rows={5}
+                                placeholder={t('Paste your resume, job description, or notes here…')}
+                                className="w-full rounded-lg border border-border-subtle bg-bg-input px-3 py-2 text-xs text-text-primary transition-colors focus:outline-none focus:border-accent-primary resize-y"
+                            />
+                        </label>
+                        <label className="block space-y-1">
+                            <span className="text-[10px] font-medium uppercase tracking-wide text-text-secondary">{t('Type')}</span>
+                            <select
+                                value={pasteDocType}
+                                onChange={(e) => setPasteDocType(e.target.value as typeof pasteDocType)}
+                                className="w-full rounded-lg border border-border-subtle bg-bg-input px-3 py-2 text-xs text-text-primary transition-colors focus:outline-none focus:border-accent-primary"
+                            >
+                                <option value="other">{t('Other / General')}</option>
+                                <option value="resume">{t('Resume')}</option>
+                                <option value="company">{t('Company info')}</option>
+                                <option value="interviewer">{t('Interviewer notes')}</option>
+                                <option value="role">{t('Role / Job description')}</option>
+                            </select>
+                            <span className="block text-[10px] text-text-tertiary">
+                                {t('Helps answers pull from the right document when a question is clearly about the company, the role, or the interviewer.')}
+                            </span>
+                        </label>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                disabled={busy || !pasteText.trim()}
+                                onClick={onAddPaste}
+                                className="rounded-md bg-accent-primary px-3 py-1.5 text-[11px] font-medium text-white transition-colors disabled:opacity-50"
+                            >
+                                {t('Add text')}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => { setShowPasteForm(false); setPasteTitle(''); setPasteText(''); }}
+                                className="rounded-md border border-border-subtle px-3 py-1.5 text-[11px] font-medium text-text-secondary"
+                            >
+                                {t('Cancel')}
+                            </button>
+                            {notice ? <span className="text-[10px] text-text-tertiary">{notice}</span> : null}
+                        </div>
+                    </div>
+                )}
             </section>
 
-            <section className="rounded-xl border border-border-subtle bg-bg-item-surface p-5 space-y-2">
-                <h4 className="text-xs font-semibold text-text-primary">
-                    {activeCompany ? t('Documents for {name}').replace('{name}', activeCompany.name) : t('Unfiled documents')}
-                </h4>
+            <section className="rounded-xl border border-border-subtle bg-bg-item-surface p-5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-semibold text-text-primary">{t('Documents')}</h4>
+                    {/* Independent of the active-company picker above — this
+                        only changes what the LIST shows, never what answers
+                        search by default. "All companies" previously had no
+                        way to be viewed at all; the list was always scoped to
+                        whichever company happened to be active. */}
+                    <select
+                        value={docFilterId === undefined ? '__all__' : (docFilterId ?? '')}
+                        onChange={(e) => setDocFilterId(e.target.value === '__all__' ? undefined : (e.target.value || null))}
+                        aria-label={t('Filter by company')}
+                        className="rounded-md border border-border-subtle bg-bg-input px-2 py-1 text-[11px] text-text-secondary focus:outline-none focus:border-accent-primary"
+                    >
+                        <option value="__all__">{t('All companies')}</option>
+                        <option value="">{t('Unfiled')}</option>
+                        {collections.map((c) => (
+                            <option key={c.id} value={c.id}>{c.name}</option>
+                        ))}
+                    </select>
+                </div>
+
+                {selectedDocIds.size > 0 ? (
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-accent-primary/10 px-3 py-1.5">
+                        <span className="text-[11px] text-text-primary">
+                            {t('{count} selected').replace('{count}', String(selectedDocIds.size))}
+                        </span>
+                        <div className="flex items-center gap-2">
+                            <button type="button" onClick={() => setSelectedDocIds(new Set())} className="text-[11px] text-text-secondary hover:text-text-primary">
+                                {t('Clear')}
+                            </button>
+                            <button
+                                type="button"
+                                disabled={bulkDeletingDocs}
+                                onClick={onBulkDeleteDocs}
+                                className="inline-flex items-center gap-1 rounded-md bg-red-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-600 disabled:opacity-60"
+                            >
+                                <Trash2 size={12} />
+                                {bulkDeletingDocs ? t('Deleting…') : t('Delete {count}').replace('{count}', String(selectedDocIds.size))}
+                            </button>
+                        </div>
+                    </div>
+                ) : null}
+
                 {docs.length === 0 ? (
                     <p className="text-[11px] text-text-tertiary">{t('Nothing added yet.')}</p>
                 ) : (
@@ -383,6 +597,13 @@ export const KnowledgeDocsPanel: React.FC = () => {
                         {docs.map((d) => (
                             <div key={d.id} className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-2 hover:bg-bg-item-active">
                                 <div className="min-w-0 flex items-center gap-2">
+                                    <input
+                                        type="checkbox"
+                                        checked={selectedDocIds.has(d.id)}
+                                        onChange={() => toggleDocSelected(d.id)}
+                                        aria-label={t('Select {title}').replace('{title}', d.title)}
+                                        className="shrink-0 accent-accent-primary"
+                                    />
                                     <FileText size={13} className="shrink-0 text-text-tertiary" />
                                     <span className="truncate text-xs text-text-primary" title={d.title}>{d.title}</span>
                                     {d.docType && d.docType !== 'other' ? (
@@ -390,14 +611,31 @@ export const KnowledgeDocsPanel: React.FC = () => {
                                     ) : null}
                                     <StatusBadge id={d.id} />
                                 </div>
-                                <button
-                                    type="button"
-                                    onClick={() => onDelete(d.id)}
-                                    aria-label={t('Delete')}
-                                    className="shrink-0 rounded-md p-1 text-text-tertiary transition-colors hover:text-red-400"
-                                >
-                                    <Trash2 size={13} />
-                                </button>
+                                <div className="flex shrink-0 items-center gap-1">
+                                    {/* Retag to a different company — previously only settable
+                                        at upload time, so a doc filed under the wrong company
+                                        (or added before one existed) had no fix short of
+                                        delete-and-re-add. */}
+                                    <select
+                                        value={d.collectionId ?? ''}
+                                        onChange={(e) => onMoveDoc(d.id, e.target.value || null)}
+                                        aria-label={t('Move to company')}
+                                        className="rounded-md border border-border-subtle bg-bg-input px-1.5 py-1 text-[10px] text-text-secondary focus:outline-none focus:border-accent-primary"
+                                    >
+                                        <option value="">{t('Unfiled')}</option>
+                                        {collections.map((c) => (
+                                            <option key={c.id} value={c.id}>{c.name}</option>
+                                        ))}
+                                    </select>
+                                    <button
+                                        type="button"
+                                        onClick={() => onDelete(d.id)}
+                                        aria-label={t('Delete')}
+                                        className="shrink-0 rounded-md p-1 text-text-tertiary transition-colors hover:text-red-400"
+                                    >
+                                        <Trash2 size={13} />
+                                    </button>
+                                </div>
                             </div>
                         ))}
                     </div>

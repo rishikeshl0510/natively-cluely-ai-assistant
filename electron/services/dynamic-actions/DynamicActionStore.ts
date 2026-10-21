@@ -47,7 +47,6 @@ export class DynamicActionStore {
         for (const existing of this.actions.values()) {
             if (
                 existing.sessionId === newAction.sessionId &&
-                existing.modeId === newAction.modeId &&
                 existing.type === newAction.type &&
                 existing.status !== 'expired' &&
                 existing.status !== 'dismissed' &&

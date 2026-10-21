@@ -59,7 +59,6 @@ export type { CodeSanityResult, CodeSanityIssue } from "./CodeSanityCheck";
 export { AnswerDiversityGuard, cleanAnswerArtifacts, isLeakedSchemaStub, isLeakedJsonEnvelope, extractAnswerFromJsonEnvelope, isProviderTransportError, isLeakedInternalTagBlock, isLeakedAnswerArtifact, stripMetaPreamble, stripFabricatedTranscriptPreamble, isFabricatedTranscriptOnly, compressToSpeakable, varySpokenOpening, SCAFFOLD_LABEL_RE, BOLD_PSEUDO_HEADER_RE } from "./answerPolish";
 export type { RepetitionVerdict, RepetitionReason, DiversityCheckOpts } from "./answerPolish";
 export type { AnswerPlan, AnswerSource, AnswerType, ContextLayer, OutputPerspective, SpeakerPerspective } from "./AnswerPlanner";
-export { applyModeFallback, MODE_CONTEXT_PROFILES } from "./modeProfiles";
 
 // Prompt System v2 — provider-neutral composer (flag: promptSystemV2).
 export {
@@ -80,7 +79,6 @@ export {
     resolveV2SystemPrompt,
     isV2ComposedPrompt,
     getV2PromptDescriptor,
-    v2ModeForActiveMode,
     v2TierForPromptTier,
     CUSTOM_INSTRUCTIONS_MAX_CHARS,
     type PromptSystemV2Mode,
@@ -89,7 +87,6 @@ export {
     type EvidenceBlockV2,
     type GenerationProfileV2,
 } from "./promptSystemV2";
-export type { ActiveModeInfo, ModeContextProfile, ModeTemplateType } from "./modeProfiles";
 export { resolveFollowUp, resolveFollowUpOrClarify, isBareFollowUp, isRefinementFollowUp, isSameSessionFollowUp, buildContextFreeClarification } from "./FollowUpResolver";
 export { classifyProviderError, isClarificationStall, isPermanentKeyError } from "./providerErrorClassifier";
 export type { ProviderErrorKind, ProviderErrorClassification } from "./providerErrorClassifier";
@@ -103,7 +100,7 @@ export { isLiveSessionMemoryEnabled, liveSessionMemoryMaxItems, liveSessionMemor
 export type { LiveSessionMemoryRolloutConfig } from "./liveSessionMemoryConfig";
 export { piTelemetry, scrubTelemetry, ageBucket } from "./piTelemetry";
 export type { PiTelemetryEvent, PiTelemetryRecord } from "./piTelemetry";
-export { resolveLiveFollowup, isContextFreeBareFollowup, toMemoryMode, toSurface, effectiveMemoryMode } from "./liveSessionMemory";
+export { resolveLiveFollowup, isContextFreeBareFollowup, toSurface, effectiveMemoryMode } from "./liveSessionMemory";
 export type { LiveTurn, LiveResolveInput } from "./liveSessionMemory";
 export {
   raceStreamWithDeadline, firstUsefulDeadlineMs, totalHardTimeoutMs,
@@ -129,8 +126,6 @@ export { validateProfileOutput, buildProfileRepairInstruction, stripProfileToken
 export type { ProfileValidationResult, ProfileViolation, ProfileViolationCode, ProfileValidationInput, CandidateSanitizeResult, AssistantVoiceSanitizeResult } from "./ProfileOutputValidator";
 export { validateProfileEvidence } from "./profileEvidenceValidator";
 export type { EvidenceValidationResult, EvidenceViolation, EvidenceViolationCode, EvidenceValidationInput } from "./profileEvidenceValidator";
-export { decideProfileIntelligence } from "./ProfileIntelligenceRouter";
-export type { ProfileIntelligenceDecision, ProfileContextType, AnswerPerspective, DecideProfileInput } from "./ProfileIntelligenceRouter";
 export { CODING_CONTRACT, CODING_CONTRACT_TINY, CODING_SECTIONS, CODING_SECTION_HEADINGS, CODING_VERIFICATION_INSTRUCTION, VERIFICATION_SPEC_RE, stripVerificationSpec, StreamingSpecStripper } from "./codingContract";
 export { verifyCodingAnswer } from "./codeVerification/verifyCodingAnswer";
 export type { VerifyCodingOptions, CorrectionFn } from "./codeVerification/verifyCodingAnswer";
@@ -138,14 +133,6 @@ export type { Verdict, VerificationOutcome, VerifyLanguage, TestCase, RunResult,
 export { extractVerificationSpec, parseProblemExamples, extractCodeBlock } from "./codeVerification/extractTests";
 export { buildContextRoute, isLayerAllowed, summarizeContextRoute } from "./contextRoute";
 export type { ContextRoute, ContextRouteLayer } from "./contextRoute";
-export {
-    classifyCustomContext,
-    splitCustomContextChunks,
-    selectCustomContextForAnswer,
-    buildScopedCustomContext,
-    summarizeCustomContextSelection,
-} from "./customContextClassifier";
-export type { CustomContextCategory, CustomContextChunk, ClassifiedCustomContext, CustomContextSelection } from "./customContextClassifier";
 export { routeLLMProviders } from "./ProviderRouter";
 export type { LLMProviderId, ProviderAttempt, ProviderAttemptStatus, ProviderAvailabilityState, ProviderCapability, ProviderModelState, ProviderRouteOptions, ProviderUnavailableReason } from "./ProviderRouter";
 export { MODE_CONFIGS } from "./types";
@@ -198,9 +185,9 @@ export {
     getOpenAiReasoningEffort
 } from "./modelCapabilities";
 export type { ModelCapabilities, ModelTier, PromptTier, OpenAiReasoningEffort } from "./modelCapabilities";
-export { resolveSourceOwnership, isExplicitProfileAsk, buildSourceSwitchClarification } from "./sourceOwnership";
-export type { SourceOwner, SourceOwnershipDecision, ResolveSourceOwnershipInput } from "./sourceOwnership";
 export { buildProfileJitPrompt, escapeProfileJitXml } from "./ProfileJitPromptBuilder";
 export type { BuildProfileJitPromptInput, BuiltProfileJitPrompt } from "./ProfileJitPromptBuilder";
+export { resolveSourceOwnership, isExplicitProfileAsk, buildSourceSwitchClarification } from "./sourceOwnership";
+export type { SourceOwner, SourceOwnershipDecision, ResolveSourceOwnershipInput } from "./sourceOwnership";
 export { evaluateFinalAnswerPolicy, assertNoForbiddenFinalAnswerPath, legacyFastPathToForbiddenPath, finalAnswerRequiresProvider, decideSessionWritePolicy } from "./FinalAnswerGenerationPolicy";
 export type { FinalGenerationMode, ForbiddenFinalAnswerPath, FinalAnswerGenerationTrace, FinalAnswerPolicyInput, FinalAnswerPolicyViolation, SessionWritePolicy, SessionWriteDecision, SessionWriteDecisionInput } from "./FinalAnswerGenerationPolicy";

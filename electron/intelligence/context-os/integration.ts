@@ -107,9 +107,7 @@ const kernel = new SourceAuthorityKernel();
 export interface BuildTurnContractForSurfaceInput {
   surface: TurnSurface;
   question: string;
-  activeModeId: string | null;
-  activeModeName?: string | null;
-  /** From buildCustomModeExecutionContract(...).sourceAuthority. */
+  /** The turn's source authority; null/unknown → 'ask_if_ambiguous'. */
   sourceAuthority: string | null | undefined;
   answerType: string | null | undefined;
   plannerVoicePerspective?: string | null;
@@ -167,8 +165,6 @@ export function buildTurnContractForSurface(input: BuildTurnContractForSurfaceIn
   return kernel.build({
     surface: input.surface,
     question: input.question,
-    activeModeId: input.activeModeId,
-    activeModeName: input.activeModeName ?? null,
     sourceAuthority: normalizeSourceAuthority(input.sourceAuthority),
     answerShape: mapAnswerTypeToAnswerShape(input.answerType),
     voicePerspective: mapPlannerVoice(input.plannerVoicePerspective),

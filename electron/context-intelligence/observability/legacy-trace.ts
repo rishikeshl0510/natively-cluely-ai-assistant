@@ -90,8 +90,7 @@ export interface LegacyTraceInput {
   originalQuestion?: string;
   resolvedQuestion?: string;
 
-  modeId?: string;
-  modePolicyVersion?: string;
+  policyVersion?: string;
 
   questionTypes?: QuestionType[];
   groundingPolicy?: GroundingPolicy;
@@ -126,8 +125,7 @@ function build(input: LegacyTraceInput): AnswerTrace {
     resolvedQuestion: input.resolvedQuestion ?? input.originalQuestion ?? '',
     resolutionConfidence: input.resolvedQuestion ? 1 : 0,
 
-    modeId: input.modeId ?? NO_POLICY,
-    modePolicyVersion: input.modePolicyVersion ?? NO_POLICY,
+    policyVersion: input.policyVersion ?? NO_POLICY,
 
     questionTypes: input.questionTypes ?? [],
     // 'OPEN_KNOWLEDGE' is NOT a safe default here — it would misrepresent an

@@ -14,7 +14,7 @@ export function renderTurnSummary(r: ContextDebugTurnComplete): string {
   const lines: string[] = [];
   lines.push('[CONTEXT_DEBUG_TURN]');
   lines.push(`Turn: ${r.identity.turnId} (${r.identity.surface})`);
-  lines.push(`Mode: ${r.mode.name ?? r.mode.canonicalId} [${r.mode.knowledgePolicy}]`);
+  lines.push(`Policy: [${r.policy.knowledgePolicy}]`);
   lines.push(`Question: ${oneLine(r.question.original)}`);
   if (r.question.resolved && r.question.resolved !== r.question.original) {
     lines.push(`Resolved: ${oneLine(r.question.resolved)}`);

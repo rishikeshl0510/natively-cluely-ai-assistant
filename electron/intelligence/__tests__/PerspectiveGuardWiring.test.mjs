@@ -1,4 +1,4 @@
-// node:test — Phase 3 wiring verification: ProfileTreeService.getCandidatePerspectiveGuard
+// node:test — Phase 3 wiring verification: getCandidatePerspectiveGuard
 // (the mode-based "candidate perspective" guard that WIDENS the manual-chat candidate
 // sanitizer trigger in ipcHandlers.ts `gemini-chat-stream`, behind profile_tree_v2_enabled
 // / NATIVELY_PROFILE_TREE_V2, default OFF).
@@ -7,7 +7,7 @@
 //   let _perspectiveExpectsCandidate = false;
 //   try {
 //     if (isIntelligenceFlagEnabled('profileTreeV2')) {
-//       const guard = ProfileTreeService.getCandidatePerspectiveGuard(mode, message);
+//       const guard = getCandidatePerspectiveGuard(mode, message);
 //       _perspectiveExpectsCandidate = guard.assistantIdentityWouldLeak;
 //     }
 //   } catch { /* guard never blocks the answer */ }
@@ -28,7 +28,7 @@
 // Run `npm run build:electron` first.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { ProfileTreeService } from '../../../dist-electron/electron/intelligence/ProfileTreeService.js';
+import { getCandidatePerspectiveGuard } from '../../../dist-electron/electron/intelligence/candidatePerspectiveGuard.js';
 import { sanitizeCandidateAnswer } from '../../../dist-electron/electron/llm/ProfileOutputValidator.js';
 
 const NATIVELY_LEAK = /\bi'?m natively\b|\bas an ai assistant\b/i;
@@ -64,7 +64,7 @@ describe('Phase 3 — getCandidatePerspectiveGuard (mode-based candidate perspec
       for (const q of IDENTITY_QUERIES) {
         const label = mode === undefined ? '(undefined)' : mode === '' ? '(empty)' : mode;
         test(`mode=${label} q="${q}" → assistantIdentityWouldLeak === true`, () => {
-          const g = ProfileTreeService.getCandidatePerspectiveGuard(mode, q);
+          const g = getCandidatePerspectiveGuard(mode, q);
           assert.equal(g.assistantIdentityWouldLeak, true, 'candidate-identity ask in a candidate mode must flag a leak');
           assert.equal(g.expectCandidateVoice, true, 'and must expect candidate voice');
           assert.equal(g.isAppIdentityQuestion, false, 'an identity ask is NOT an app-identity question');
@@ -78,7 +78,7 @@ describe('Phase 3 — getCandidatePerspectiveGuard (mode-based candidate perspec
     for (const mode of ['technical-interview', 'general', 'looking-for-work', 'recruiting']) {
       for (const q of APP_IDENTITY_QUERIES) {
         test(`mode=${mode} q="${q}" → isAppIdentityQuestion === true, assistantIdentityWouldLeak === false`, () => {
-          const g = ProfileTreeService.getCandidatePerspectiveGuard(mode, q);
+          const g = getCandidatePerspectiveGuard(mode, q);
           assert.equal(g.isAppIdentityQuestion, true, 'a genuine app question must be recognised as app-identity');
           assert.equal(g.assistantIdentityWouldLeak, false, 'app questions must NOT be flagged as a candidate-voice leak (the app IS the right answer)');
           assert.equal(g.expectCandidateVoice, false, 'and must NOT force candidate voice');
@@ -92,7 +92,7 @@ describe('Phase 3 — getCandidatePerspectiveGuard (mode-based candidate perspec
   describe("non-candidate mode ('sales') does NOT widen the sanitizer trigger", () => {
     for (const q of [...IDENTITY_QUERIES, 'what are your projects', 'walk me through your background']) {
       test(`mode=sales q="${q}" → assistantIdentityWouldLeak === false`, () => {
-        const g = ProfileTreeService.getCandidatePerspectiveGuard('sales', q);
+        const g = getCandidatePerspectiveGuard('sales', q);
         assert.equal(g.assistantIdentityWouldLeak, false, 'must NOT force candidate voice / strip assistant-meta in a sales answer');
         assert.equal(g.expectCandidateVoice, false);
         assert.match(g.reason, /^non_candidate_mode:/);
@@ -101,7 +101,7 @@ describe('Phase 3 — getCandidatePerspectiveGuard (mode-based candidate perspec
 
     // An app question in sales also must not widen the trigger.
     test('mode=sales q="are you an AI?" → leak === false, isAppIdentityQuestion === true', () => {
-      const g = ProfileTreeService.getCandidatePerspectiveGuard('sales', 'are you an AI?');
+      const g = getCandidatePerspectiveGuard('sales', 'are you an AI?');
       assert.equal(g.assistantIdentityWouldLeak, false);
       assert.equal(g.isAppIdentityQuestion, true);
     });
@@ -120,7 +120,7 @@ describe('Phase 3 — getCandidatePerspectiveGuard (mode-based candidate perspec
     ]) {
       test(`getCandidatePerspectiveGuard(${JSON.stringify(mode)}, ${JSON.stringify(q)}) returns a complete verdict`, () => {
         let g;
-        assert.doesNotThrow(() => { g = ProfileTreeService.getCandidatePerspectiveGuard(mode, q); });
+        assert.doesNotThrow(() => { g = getCandidatePerspectiveGuard(mode, q); });
         assert.equal(typeof g.assistantIdentityWouldLeak, 'boolean');
         assert.equal(typeof g.expectCandidateVoice, 'boolean');
         assert.equal(typeof g.isAppIdentityQuestion, 'boolean');
@@ -132,7 +132,7 @@ describe('Phase 3 — getCandidatePerspectiveGuard (mode-based candidate perspec
     }
 
     test('an unknown (non-empty) mode is NOT candidate-default → does not widen', () => {
-      const g = ProfileTreeService.getCandidatePerspectiveGuard('some-unknown-mode', 'who are you');
+      const g = getCandidatePerspectiveGuard('some-unknown-mode', 'who are you');
       assert.equal(g.assistantIdentityWouldLeak, false, 'only the listed candidate modes + empty/undefined widen; an arbitrary string does not');
     });
   });
@@ -185,7 +185,7 @@ describe('Phase 3 safety — widening the trigger never over-strips a clean answ
   // as a half-stripped fragment. This documents the boundary; the GUARD is what protects app
   // answers, not the sanitizer.
   test('guard, not sanitizer, is what protects a legitimate app answer (app q → not widened)', () => {
-    const g = ProfileTreeService.getCandidatePerspectiveGuard('general', 'are you an AI?');
+    const g = getCandidatePerspectiveGuard('general', 'are you an AI?');
     assert.equal(g.assistantIdentityWouldLeak, false, 'app question never widens the trigger → its app answer is never sent to the candidate sanitizer');
   });
 });

@@ -6,7 +6,6 @@ import type {
   MeetingModeSectionInput,
   MeetingNoteSection,
   MeetingSummaryGenerationMeta,
-  MeetingSummaryModeMeta,
   MeetingSummaryV3,
   NormalizedTranscript,
   NoteBlock,
@@ -46,10 +45,8 @@ export interface ReduceParams {
   title?: string;
   atoms: ChunkMeetingAtoms[];
   normalizedTranscript: NormalizedTranscript;
-  modeTemplateType?: string | null;
   modeNoteSections?: MeetingModeSectionInput[];
   transcriptCoverage?: number;
-  mode?: MeetingSummaryModeMeta;
   generation?: Partial<MeetingSummaryGenerationMeta>;
 }
 
@@ -66,9 +63,9 @@ export class MeetingSummaryReducer {
     const sections = buildSections(params.modeNoteSections || [], atoms, sectionWarnings);
     const timeline = buildTimeline(atoms, decisions, actionItems, risks);
     // "Summary" (rendered at the top of the notes) = outcome-first, grounded, no filler.
-    const tldr = buildSummary(decisions, actionItems, risks, atoms, sections, params.modeTemplateType);
+    const tldr = buildSummary(decisions, actionItems, risks, atoms, sections);
     const whatChanged = buildWhatChanged(atoms, decisions).slice(0, 6);
-    const overview = buildOverview(tldr, atoms, decisions, sections, params.modeTemplateType, params.normalizedTranscript.totalTokensEstimate);
+    const overview = buildOverview(tldr, atoms, decisions, params.normalizedTranscript.totalTokensEstimate);
     const actionConfidence = deriveActionConfidence(actionItems);
     const transcriptCoverage = Math.max(0, Math.min(1, typeof params.transcriptCoverage === 'number' ? params.transcriptCoverage : (params.normalizedTranscript.totalChars > 0 ? 1 : 0)));
     // Order matters: sourceQuality.warnings is capped downstream (sanitizeStringArray keeps
@@ -111,7 +108,6 @@ export class MeetingSummaryReducer {
         actionItemConfidence: actionConfidence,
         warnings: dedupeStrings(warnings),
       },
-      mode: params.mode || {},
       generation,
       noteBlocks: buildNoteBlocks({ tldr, whatChanged, decisions, actionItems, openQuestions, risks, sections }),
     };
@@ -223,17 +219,6 @@ function buildWhatChanged(atoms: ChunkMeetingAtoms[], decisions: DecisionItem[])
 // (ModesManager.ts) — buildSections carries those titles into
 // summary.sections verbatim. Unknown/custom modes fall through to the generic
 // shape (their custom sections still render below).
-const MODE_HEADLINE_SECTIONS: Record<string, string[]> = {
-  'technical-interview': ['Hiring signal', 'Problem discussed', 'Approach'],
-  lecture: ['Study summary', 'Core concepts'],
-  sales: ['Buying signals', 'Pain points', 'Next steps'],
-  recruiting: ['Role fit', 'Candidate profile'],
-  'team-meet': ['Progress since last sync', 'Blockers'],
-  'looking-for-work': ['Role fit', 'Next steps'],
-  seminar: ['Core concepts', 'Open questions'],
-  'call-center': ['Customer issue', 'Resolution'],
-};
-
 const CONFIDENCE_RANK: Record<string, number> = { high: 0, medium: 1, low: 2 };
 const rankConfidence = (c?: string): number => CONFIDENCE_RANK[c || ''] ?? 1;
 
@@ -254,17 +239,8 @@ const rankConfidence = (c?: string): number => CONFIDENCE_RANK[c || ''] ?? 1;
 //     breaks ties);
 //   - the next step prefers explicit over inferred, then confidence;
 //   - a HIGH-severity risk is always included, not just as filler;
-//   - the lead line comes from the active mode's defining section.
-function buildSummary(decisions: DecisionItem[], actionItems: ActionItem[], risks: RiskItem[], atoms: ChunkMeetingAtoms[], sections: MeetingNoteSection[], modeTemplateType?: string | null): string[] {
+function buildSummary(decisions: DecisionItem[], actionItems: ActionItem[], risks: RiskItem[], atoms: ChunkMeetingAtoms[], sections: MeetingNoteSection[]): string[] {
   const out: string[] = [];
-
-  // Mode-defining lead: the first non-empty bullet of the mode's top section.
-  const headlineTitles = MODE_HEADLINE_SECTIONS[modeTemplateType || ''] || [];
-  for (const title of headlineTitles) {
-    const sec = sections.find(sect => sect.title === title && sect.bullets.length > 0);
-    const bullet = sec?.bullets[0]?.text?.trim();
-    if (bullet) { out.push(bullet); break; }
-  }
 
   const purpose = atoms.map(a => a.brief).find(Boolean) || sections.find(sect => sect.bullets.length)?.bullets[0]?.text;
   if (purpose) out.push(purpose);
@@ -334,7 +310,7 @@ export function getOverviewBand(totalTokensEstimate: number): OverviewBand {
 // than just the first two summary bullets. Capped to the length band's maxWords (see
 // getOverviewBand above) rather than a fixed 400, so a long meeting's deterministic
 // fallback isn't truncated to the same size as a short one's.
-function buildOverview(summary: string[], atoms: ChunkMeetingAtoms[], decisions: DecisionItem[], sections: MeetingNoteSection[] = [], modeTemplateType?: string | null, totalTokensEstimate?: number): string {
+function buildOverview(summary: string[], atoms: ChunkMeetingAtoms[], decisions: DecisionItem[], totalTokensEstimate?: number): string {
   const briefs = dedupeStrings(atoms.map(a => a.brief).filter(Boolean));
   const parts: string[] = [];
   if (briefs.length) parts.push(briefs.join(' '));
@@ -345,15 +321,6 @@ function buildOverview(summary: string[], atoms: ChunkMeetingAtoms[], decisions:
     .sort((x, y) => rankConfidence(x.d.confidence) - rankConfidence(y.d.confidence) || x.i - y.i)
     .slice(0, 3).map(({ d }) => d.text);
   if (topDecisions.length) parts.push(`Key decisions: ${topDecisions.join('; ')}.`);
-  // Mode-defining close, so the overview paragraph also reads in the mode's
-  // own terms (a technical interview ends on the hiring signal, a lecture on
-  // its study summary) instead of always generic decisions.
-  const headlineTitles = MODE_HEADLINE_SECTIONS[modeTemplateType || ''] || [];
-  for (const title of headlineTitles) {
-    const sec = sections.find(sect => sect.title === title && sect.bullets.length > 0);
-    const bullet = sec?.bullets[0]?.text?.trim();
-    if (bullet && !parts.some(pp => pp.includes(bullet))) { parts.push(`${title}: ${bullet}`); break; }
-  }
   const text = parts.join(' ').replace(/\s+/g, ' ').trim();
   const words = text.split(/\s+/);
   const maxWords = getOverviewBand(totalTokensEstimate ?? 0).maxWords;
@@ -362,40 +329,29 @@ function buildOverview(summary: string[], atoms: ChunkMeetingAtoms[], decisions:
 
 // Deterministic follow-up body (fallback used when the LLM follow-up generator is
 // unavailable or scope-denied). Kept exported so FollowUpDraftGenerator can reuse it.
-// Mode-aware: salutation, opening, section labels and sign-off match the meeting mode
-// so an offline draft still reads correctly for its audience (a sales prospect, a
-// candidate, an internal team, a study recap, etc.) rather than always "Hi team,".
-export function buildFollowUpBody(decisions: DecisionItem[], actionItems: ActionItem[], mode?: string | null): string {
-  // Per-mode scaffold: [salutation, opening, decisionsLabel, nextStepsLabel, emptyLine, signoff]
-  // A null salutation/sign-off means "omit" (study notes, interviewer feedback).
+export function buildFollowUpBody(decisions: DecisionItem[], actionItems: ActionItem[]): string {
   // `emptyNoNextSteps` overrides `empty` while INCLUDE_NEXT_STEPS is false: with the
   // action-item block suppressed, "no decisions OR action items were captured" would be
-  // a false statement on a meeting that did produce action items — only the decisions
-  // block can be missing at that point. Modes whose `empty` line never mentions action
-  // items don't need an override.
-  const S: Record<string, { salutation: string | null; opening: string; decisionsLabel: string; nextStepsLabel: string; empty: string; emptyNoNextSteps?: string; signoff: string | null }> = {
-    general:              { salutation: 'Hi team,',            opening: 'Thanks for the conversation.',           decisionsLabel: 'Decisions confirmed:', nextStepsLabel: 'Next steps:',        empty: 'No explicit decisions or action items were captured.', emptyNoNextSteps: 'No explicit decisions were captured.', signoff: 'Best,' },
-    sales:                { salutation: 'Hi there,',           opening: 'Thanks for taking the time to meet today.', decisionsLabel: 'What we aligned on:',  nextStepsLabel: 'Next steps:',        empty: 'It was great connecting — I\'ll follow up with next steps shortly.', signoff: 'Best regards,' },
-    // Recruiting omits the decisions block from the deterministic fallback entirely:
-    // negative-hiring decisions or Concerns would be leaked to the candidate if rendered.
-    recruiting:           { salutation: 'Hi there,',           opening: 'Thank you for taking the time to speak with us today.', decisionsLabel: '',                       nextStepsLabel: 'What happens next:',  empty: 'Thanks again — we\'ll be in touch about next steps soon.', signoff: 'Best,' },
-    'team-meet':          { salutation: 'Hi team,',            opening: 'Quick recap from our sync:',             decisionsLabel: 'Decisions:',           nextStepsLabel: 'Owners & next steps:', empty: 'No decisions or action items were captured this time.', emptyNoNextSteps: 'No decisions were captured this time.', signoff: 'Thanks,' },
-    'looking-for-work':   { salutation: 'Dear interviewer,',   opening: 'Thank you for taking the time to speak with me today.', decisionsLabel: 'What we discussed:',   nextStepsLabel: 'Next steps:',        empty: 'Thank you again for the conversation — I really enjoyed it.', signoff: 'Best regards,' },
-    'technical-interview':{ salutation: null,                  opening: 'Interview debrief:',                     decisionsLabel: 'Assessment:',          nextStepsLabel: 'Recommended next step:', empty: 'No decisions were recorded during the session.', signoff: null },
-    lecture:              { salutation: null,                  opening: 'Study recap:',                           decisionsLabel: 'Key points:',          nextStepsLabel: 'To review:',         empty: 'No key points were captured.', signoff: null },
+  // a false statement on a meeting that did produce action items.
+  const p = {
+    salutation: 'Hi team,',
+    opening: 'Thanks for the conversation.',
+    decisionsLabel: 'Decisions confirmed:',
+    nextStepsLabel: 'Next steps:',
+    empty: 'No explicit decisions or action items were captured.',
+    emptyNoNextSteps: 'No explicit decisions were captured.',
+    signoff: 'Best,',
   };
-  const p = (mode && S[mode]) || S.general;
 
   const lines: string[] = [];
-  if (p.salutation) lines.push(p.salutation, '');
+  lines.push(p.salutation, '');
   lines.push(p.opening);
   // `rendered` tracks whether ANY substantive block made it into the body. With the
   // next-steps block suppressed, "decisions.length === 0 && actionItems.length === 0"
   // is no longer the right emptiness test: a meeting with action items but no
-  // decisions — and every recruiting draft, whose decisionsLabel is deliberately
-  // empty — would otherwise render as salutation + opening + sign-off and nothing else.
+  // decisions would otherwise render as salutation + opening + sign-off and nothing else.
   let rendered = false;
-  if (decisions.length > 0 && p.decisionsLabel) {
+  if (decisions.length > 0) {
     lines.push('', p.decisionsLabel, ...decisions.slice(0, 5).map(item => `- ${item.text}`));
     rendered = true;
   }
@@ -408,8 +364,8 @@ export function buildFollowUpBody(decisions: DecisionItem[], actionItems: Action
     }));
     rendered = true;
   }
-  if (!rendered) lines.push('', (!INCLUDE_NEXT_STEPS && p.emptyNoNextSteps) || p.empty);
-  if (p.signoff) lines.push('', p.signoff);
+  if (!rendered) lines.push('', !INCLUDE_NEXT_STEPS ? p.emptyNoNextSteps : p.empty);
+  lines.push('', p.signoff);
   return lines.join('\n');
 }
 

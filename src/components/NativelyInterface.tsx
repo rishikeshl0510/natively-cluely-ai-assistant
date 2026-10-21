@@ -11,7 +11,6 @@ import {
   HelpCircle,
   Image,
   Lightbulb,
-  List,
   MessageSquare,
   Mic,
   Pencil,
@@ -504,16 +503,6 @@ interface NativelyInterfaceProps {
   interfaceTheme?: MeetingInterfaceTheme;
 }
 
-const buildConversationContextFromMessages = (items: Message[]): string =>
-  items
-    .filter((m) => !(m.role === 'user' && (m.hasScreenshot || m.isQuickActionLabel)))
-    .map(
-      (m) =>
-        `${m.role === 'interviewer' ? 'Interviewer' : m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`,
-    )
-    .slice(-20)
-    .join('\n');
-
 // PERF: HighlightedCode renders a single fenced code block. Hoisted to module
 // scope and wrapped in React.memo so a parent re-render does not re-tokenize
 // existing code blocks. SyntaxHighlighter (Prism) has no internal render
@@ -986,7 +975,12 @@ const MessageRow = React.memo(
       msg.role === 'user'
         ? 'max-w-[72%] px-[13.6px] py-[10.2px]'
         : msg.role === 'system'
-        ? 'max-w-[85%] p-0'
+        // The answer uses the panel's FULL width (2026-10-21, user: "why do
+        // we not directly use the entire width for answer... can't we remove
+        // that" — was capped at 85% like a chat bubble, but the answer is the
+        // primary content, not a conversational reply that benefits from
+        // being visually narrower than its container).
+        ? 'max-w-full w-full p-0'
         : 'max-w-[85%] px-4 py-3';
     return (
       <div className="w-full min-w-0" {...(isCodeMsg ? { 'data-code-msg': 'true' } : {})}>
@@ -1278,7 +1272,6 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
   const [sttInterviewerProvider, setSttInterviewerProvider] = useState<string>('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [conversationContext, setConversationContext] = useState<string>('');
   const [isManualRecording, setIsManualRecording] = useState(false);
   const isRecordingRef = useRef(false); // Ref to track recording state (avoids stale closure)
   const [manualTranscript, setManualTranscript] = useState('');
@@ -1336,34 +1329,6 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
   // synchronously and the /dom POST can land a beat later. Cleared on
   // delivery (onDomContextReceived) and on the screenshot-fallback notice.
   const pendingPageCaptureAtRef = useRef<number | null>(null);
-
-  // Multi-tab picker: when the user wants to choose which browser tab to capture
-  // (e.g. the auto-pick grabbed the wrong one), we ask the extension for its open
-  // tabs and show a compact list. null = closed; [] = loading/empty.
-  const [tabPicker, setTabPicker] = useState<Array<{ id: number; title: string; url: string }> | null>(null);
-  const [tabPickerLoading, setTabPickerLoading] = useState(false);
-
-  const openTabPicker = useCallback(async () => {
-    setTabPickerLoading(true);
-    setTabPicker([]);
-    try {
-      const res = await window.electronAPI?.phoneMirrorListTabs?.();
-      setTabPicker(res?.tabs ?? []);
-    } catch {
-      setTabPicker([]);
-    } finally {
-      setTabPickerLoading(false);
-    }
-  }, []);
-
-  const pickTab = useCallback(async (tabId: number) => {
-    setTabPicker(null);
-    try {
-      await window.electronAPI?.phoneMirrorCaptureTab?.(tabId);
-    } catch (_) {
-      /* the desktop logs the reason; the chip will appear on success */
-    }
-  }, []);
 
   /**
    * BROWSER DOM CONTEXT INTEGRATION
@@ -1907,11 +1872,6 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
     return stored ? stored === 'true' : true;
   });
 
-  // Active mode name. (A mode/sources chip rendered here briefly on
-  // 2026-07-31 and was removed on user feedback — the zero-sources signal
-  // lives in Settings' per-file index badges and the [V3] attachedFiles log
-  // field instead.)
-  const [activeModeLabel, setActiveModeLabel] = useState<string | null>(null);
   const [llmProviderLabel, setLlmProviderLabel] = useState<string>('unknown');
   const [llmPrivacyLabel, setLlmPrivacyLabel] = useState<string | null>(null);
   const [screenContextStatus, setScreenContextStatus] = useState<
@@ -1926,33 +1886,6 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
   const [latestVisionFailureReason, setLatestVisionFailureReason] = useState<string | undefined>(
     undefined,
   );
-
-  useEffect(() => {
-    // Load initial active mode name
-    window.electronAPI
-      ?.modesGetActive?.()
-      .then((mode: { name: string } | null) => setActiveModeLabel(mode?.name ?? null))
-      .catch(() => {});
-    // Live-update whenever mode is activated/deactivated
-    const unsub = window.electronAPI?.onModeChanged?.(
-      (data: { id: string | null; name: string | null }) => {
-        setActiveModeLabel(data.name);
-        // Defect G (2026-08-01): a mode switch must tear down in-flight chat
-        // UI state, not just relabel the badge — otherwise an answer planned
-        // under the old mode keeps its placeholder alive and lands visually
-        // as the NEW mode's answer. cancelActiveChatStream stops the active
-        // stream (main-side gemini-chat-stream-stop), finalizes any partial
-        // text, and drops a tokenless placeholder; committed history rows are
-        // never touched. Referencing it inside this closure (not the deps
-        // array) is deliberate: it is declared later in the component, so the
-        // deps array would evaluate it in its temporal dead zone at first
-        // render, while this IPC callback only ever runs after mount. It is a
-        // stable useCallback, so no re-subscription is needed.
-        cancelActiveChatStream();
-      },
-    );
-    return () => unsub?.();
-  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -2012,24 +1945,6 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
     });
     return () => unsubscribe();
   }, [refreshCurrentModel]);
-
-  useEffect(() => {
-    let mounted = true;
-    window.electronAPI?.getDirectAssistEnabled?.()
-      .then((enabled) => {
-        if (mounted) setDirectAssistEnabled(enabled === true);
-      })
-      .catch(() => {
-        if (mounted) setDirectAssistEnabled(false);
-      });
-    const unsubscribe = window.electronAPI?.onDirectAssistEnabledChanged?.((enabled) => {
-      if (mounted) setDirectAssistEnabled(enabled === true);
-    });
-    return () => {
-      mounted = false;
-      unsubscribe?.();
-    };
-  }, []);
 
   // Dynamic Action Button Mode (Recap vs Brainstorm)
   const [actionButtonMode, setActionButtonMode] = useState<'recap' | 'brainstorm'>('recap');
@@ -3336,12 +3251,15 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
   // the auto-machinery uses — so manual and automatic expansion are visually
   // identical (both CSS-only now).
   const handleManualResizeToggle = useCallback(() => {
-    const current = Math.round(shellWidth.get());
-    const target =
-      current >= SHELL_WIDTH_EXPANDED ? SHELL_WIDTH_COLLAPSED : SHELL_WIDTH_EXPANDED;
-    manualWidthOverrideRef.current = target;
-    startTransition(target);
-  }, [shellWidth, startTransition, SHELL_WIDTH_COLLAPSED, SHELL_WIDTH_EXPANDED]);
+    // Collapsed state removed entirely (2026-10-21, user: "the UI should
+    // only be in the expanded state, no collapsed state, remove that") — this
+    // used to toggle between SHELL_WIDTH_EXPANDED and SHELL_WIDTH_COLLAPSED;
+    // now it can only ever resolve to expanded, so there is no remaining path
+    // (manual or automatic — see the disabled auto-collapse branches in
+    // checkCodeVisibility above) that can shrink the panel below its full width.
+    manualWidthOverrideRef.current = SHELL_WIDTH_EXPANDED;
+    startTransition(SHELL_WIDTH_EXPANDED);
+  }, [startTransition, SHELL_WIDTH_EXPANDED]);
 
   // ── Free-form resize handles ──────────────────────────────────────────────
   // EAST-side directions only ('e', 's', 'se'). A west-side handle would need
@@ -3886,7 +3804,11 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
         stableVisibilityTimerRef.current = null;
       }
       pendingVisibilityRef.current = null;
-      if (codeExpandedRef.current) startTransition(SHELL_WIDTH_COLLAPSED);
+      // Auto-collapse-on-unmount disabled (2026-10-21, user: "it doesn't have
+      // to expand, I can always be big... I just want to make it not have
+      // scrollbars, no restricted width collapsing expanding"). The manual
+      // resize toggle (SHELL_WIDTH_COLLAPSED usage further below) is the only
+      // remaining way to shrink the panel — this scanner no longer does it on its own.
       return;
     }
 
@@ -3939,8 +3861,12 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
       stableVisibilityTimerRef.current = null;
       const target = pendingVisibilityRef.current;
       pendingVisibilityRef.current = null;
-      if (target !== null && target !== codeExpandedRef.current) {
-        startTransition(target ? SHELL_WIDTH_EXPANDED : SHELL_WIDTH_COLLAPSED);
+      // Auto-collapse disabled (2026-10-21, user request — see the other
+      // disabled branch above): only ever auto-EXPAND when code becomes
+      // visible, never auto-shrink back down when it scrolls away. Shrinking
+      // is now exclusively a manual, user-initiated action (the resize toggle).
+      if (target === true && target !== codeExpandedRef.current) {
+        startTransition(SHELL_WIDTH_EXPANDED);
       }
     }, STABILITY_MS);
   }, [startTransition, SHELL_WIDTH_COLLAPSED, SHELL_WIDTH_EXPANDED]);
@@ -4229,11 +4155,6 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
   }, []);
   // ────────────────────────────────────────────────────────────────────────
 
-  // Build conversation context from messages
-  useEffect(() => {
-    setConversationContext(buildConversationContextFromMessages(messages));
-  }, [messages]);
-
   // Listen for settings window visibility changes
   useEffect(() => {
     if (!window.electronAPI?.onSettingsVisibilityChange) return;
@@ -4355,7 +4276,6 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
     if (!window.electronAPI?.onSessionReset) return;
     const unsubscribe = window.electronAPI.onSessionReset(() => {
       console.log('[NativelyInterface] Resetting session state...');
-      window.electronAPI?.cancelChatStream?.();
       chatStreamIdRef.current = null;
       chatStreamSourceRef.current = null;
       requestStartTimeRef.current = null;
@@ -5630,277 +5550,15 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
     setIsProcessing(false);
   }, []);
 
-  useEffect(() => {
-    if (!window.electronAPI?.onDirectAssistEvent) return;
-    const unsubscribe = window.electronAPI.onDirectAssistEvent((event: DirectAssistRendererEvent) => {
-      const active = activeDirectAssistRef.current;
-      if (!active || event.requestId !== active.requestId) return;
-      if (active.completed) return;
-
-      if (event.type === 'start') {
-        // Remember the provider the user actually selected. provider_switch
-        // and done fire later and must word their notice against THIS
-        // original choice, not whatever rung happens to be open at the time.
-        active.originalProvider = event.provider;
-
-        // Stamp which fields Direct Assist dropped to fit the context window
-        // onto the question card, so a thin-looking answer isn't a silent
-        // mystery. userMessageId is only set for surfaces that create a
-        // distinct question card (all current callers do).
-        if ((event.trimmedFields?.length || event.shortenedFields?.length) && active.userMessageId) {
-          const userMessageId = active.userMessageId;
-          const trimmed = [...(event.trimmedFields ?? [])];
-          const shortened = [...(event.shortenedFields ?? [])];
-          setMessages((prev) => prev.map((message) =>
-            message.id === userMessageId
-              ? { ...message, trimmedFields: trimmed, shortenedFields: shortened }
-              : message,
-          ));
-        }
-        return;
-      }
-
-      if (event.type === 'delta') {
-        if (event.sequence <= active.lastSequence) return;
-        active.lastSequence = event.sequence;
-        if (!event.text) return;
-        active.answerText += event.text;
-        queueToken('chat', event.text);
-        return;
-      }
-
-      if (event.type === 'provider_switch') {
-        // NOT terminal, and its sequence is a snapshot of the delta counter,
-        // never a slot of its own — it must never advance active.lastSequence
-        // (a switch always carries 0, which would otherwise be read as a
-        // stale/older terminal event by the guard below and settle the
-        // request as cancelled). The notice lands on the answer card, not
-        // the question card.
-        //
-        // provider_switch fires when a rung is OPENED, before it has
-        // produced a single token — and on an A -> B -> C walk, main queues
-        // switches and drains them back to back just before the first
-        // delta, so the renderer can see switch(A->B) then switch(B->C) with
-        // B never having answered anything. Word this as an ATTEMPT, never
-        // an outcome, so it stays accurate at every intermediate step and
-        // even if the ladder later fails entirely. 'done' (below) is the
-        // only place that upgrades this to "answered by".
-        active.hasSwitched = true;
-        const placeholderId = active.placeholderId;
-        const noticeText = `${event.from.provider} didn't respond — trying ${event.to.provider}…`;
-        setMessages((prev) => prev.map((message) =>
-          message.id === placeholderId
-            ? { ...message, fallbackNotice: noticeText }
-            : message,
-        ));
-        return;
-      }
-
-      // LATENT TRAP: everything past this point treats an unrecognized
-      // event.type as terminal — it falls through 'done' / 'error' into the
-      // bare settleDirectAssistIncomplete(active, 'Request cancelled.') at
-      // the bottom of this callback. That is correct for today's actual
-      // terminal types, but it is NOT "unknown ⇒ ignore": a future
-      // non-terminal event added without its own branch ABOVE this guard
-      // (next to 'start'/'delta'/'provider_switch') will read as a stale-or-
-      // fresh terminal event and settle the request as cancelled, exactly
-      // like provider_switch would have without its branch above.
-      //
-      // Terminal events carry the last emitted delta sequence, not the next
-      // sequence. Accept equality so start -> delta(1) -> done(1) seals; only a
-      // genuinely older terminal event is stale.
-      if (event.sequence < active.lastSequence) return;
-      active.lastSequence = event.sequence;
-
-      if (event.type === 'done') {
-        const answer = event.fullText ?? active.answerText;
-        if (!answer) {
-          activeDirectAssistRef.current = null;
-          settleDirectAssistIncomplete(
-            active,
-            directAssistErrorText('INCOMPLETE_STREAM', 'The model returned no answer.'),
-          );
-          return;
-        }
-
-        // Content actually arrived: if any provider_switch fired for this
-        // request, this is where — and only where — the attempt-worded
-        // notice upgrades to an outcome. Name the ORIGINAL selection and the
-        // provider that actually answered (event.provider, from done, not
-        // whichever rung a queued switch last opened). If the ladder never
-        // switched, leave fallbackNotice untouched (absent).
-        if (active.hasSwitched && active.originalProvider) {
-          const finalNoticeText = `${active.originalProvider} didn't respond — answered by ${event.provider}.`;
-          const finalPlaceholderId = active.placeholderId;
-          setMessages((prev) => prev.map((message) =>
-            message.id === finalPlaceholderId
-              ? { ...message, fallbackNotice: finalNoticeText }
-              : message,
-          ));
-        }
-
-        // The ONLY Direct history write. Both rows are appended atomically after
-        // a successful terminal event, then bounded by completed turns.
-        const completedTurns: DirectAssistHistoryTurn[] = [
-          ...directAssistHistoryRef.current,
-          {
-            role: 'user',
-            content: active.currentRequest,
-            ...(active.imagePaths.length ? { imagePaths: active.imagePaths } : {}),
-          },
-          { role: 'assistant', content: answer },
-        ];
-        directAssistHistoryRef.current = completedTurns.slice(-24);
-        setIsProcessing(false);
-
-        if (streamingMsgIdRef.current === active.placeholderId) {
-          // Keep Direct ownership until the reveal actually seals. Clearing it
-          // at the provider's done event would let a late legacy token enter the
-          // still-streaming row during the paced final reveal.
-          active.completed = true;
-          finalizeWhenRevealCaughtUp(active.placeholderId, 'chat', answer);
-        } else {
-          activeDirectAssistRef.current = null;
-          setMessages((prev) => prev.map((message) =>
-            message.id === active.placeholderId
-              ? {
-                  ...message,
-                  text: answer,
-                  isStreaming: false,
-                  isCode: answer.includes('```') || answer.includes('#include'),
-                }
-              : message,
-          ));
-        }
-        return;
-      }
-
-      if (event.type === 'error') {
-        activeDirectAssistRef.current = null;
-        settleDirectAssistIncomplete(
-          active,
-          directAssistErrorText(event.error.code, event.error.message),
-        );
-        return;
-      }
-
-      activeDirectAssistRef.current = null;
-      settleDirectAssistIncomplete(active, 'Request cancelled.');
-    });
-    return () => unsubscribe?.();
-  }, [finalizeWhenRevealCaughtUp, queueToken, settleDirectAssistIncomplete]);
-
-  const beginDirectAssist = useCallback(async ({
-    source,
-    currentRequest,
-    imagePaths,
-    pageContext: directPageContext,
-    transcript,
-    userMessageId,
-  }: {
-    source: DirectAssistSource;
-    currentRequest: string;
-    imagePaths?: string[];
-    pageContext?: { dom?: string; ocr?: string; url?: string; title?: string };
-    transcript?: string;
-    userMessageId?: string;
-  }) => {
-    legacyIntelligenceTombstonedRef.current = true;
-    liveAnswerGenIdRef.current = Number.MAX_SAFE_INTEGER;
-
-    const previous = activeDirectAssistRef.current;
-    if (previous) {
-      activeDirectAssistRef.current = null;
-      if (!previous.completed) {
-        void window.electronAPI?.cancelDirectAssist?.(previous.requestId, previous.source).catch(() => {});
-        settleDirectAssistIncomplete(previous, 'Superseded by a newer request.');
-      }
-    }
-
-    // Direct and legacy streams share the single answer panel. Retire any legacy
-    // owner before reserving the Direct placeholder; requestId correlation then
-    // rejects every late Direct event from an older turn.
-    window.electronAPI?.cancelChatStream?.();
-    chatStreamIdRef.current = null;
-    chatStreamSourceRef.current = null;
-    forceFinalizeStaleRagStream();
-    flushToken();
-
-    const requestId = createDirectAssistRequestId();
-    const placeholderId = genMessageId();
-    const active: ActiveDirectAssistRequest = {
-      requestId,
-      source,
-      currentRequest,
-      imagePaths: imagePaths ? [...imagePaths] : [],
-      placeholderId,
-      userMessageId,
-      lastSequence: -1,
-      answerText: '',
-    };
-    activeDirectAssistRef.current = active;
-    streamingMsgIdRef.current = placeholderId;
-    streamingIntentRef.current = 'chat';
-    streamingTextRef.current = '';
-    streamingNodeRef.current = null;
-    streamingRenderModeRef.current = 'imperative';
-    pinAnswerPanelRef.current();
-    setIsProcessing(true);
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: placeholderId,
-        role: 'system',
-        text: '',
-        intent: 'chat',
-        isStreaming: true,
-      },
-    ]);
-
-    try {
-      const response = await window.electronAPI.startDirectAssist({
-        requestId,
-        source,
-        // Preserve the current instruction byte-for-byte, including a /skill or
-        // $skill prefix. Main resolves `skillId`; it does not need renderer-side
-        // prompt rewriting or instruction injection.
-        currentRequest,
-        skillId: directAssistSkillId(currentRequest),
-        history: directAssistHistoryRef.current.slice(-24),
-        ...(directPageContext ? { pageContext: directPageContext } : {}),
-        ...(imagePaths && imagePaths.length > 0 ? { imagePaths } : {}),
-        ...(transcript ? { transcript } : {}),
-      });
-      if (activeDirectAssistRef.current?.requestId !== requestId) return;
-      if (!response.accepted || response.requestId !== requestId) {
-        activeDirectAssistRef.current = null;
-        const code = response.error?.code || 'DIRECT_ASSIST_REJECTED';
-        const message = response.error?.message || 'Direct Assist could not start this request.';
-        settleDirectAssistIncomplete(active, directAssistErrorText(code, message));
-      }
-    } catch (error) {
-      if (activeDirectAssistRef.current?.requestId !== requestId) return;
-      activeDirectAssistRef.current = null;
-      settleDirectAssistIncomplete(
-        active,
-        directAssistErrorText(
-          'DIRECT_ASSIST_UNAVAILABLE',
-          error instanceof Error ? error.message : String(error),
-        ),
-      );
-    }
-  }, [flushToken, forceFinalizeStaleRagStream, settleDirectAssistIncomplete]);
 
   const cancelActiveChatStream = useCallback(() => {
     const direct = activeDirectAssistRef.current;
     if (direct) {
       activeDirectAssistRef.current = null;
       if (!direct.completed) {
-        void window.electronAPI?.cancelDirectAssist?.(direct.requestId, direct.source).catch(() => {});
         settleDirectAssistIncomplete(direct, 'Request cancelled.');
       }
     }
-    window.electronAPI?.cancelChatStream?.();
     chatStreamIdRef.current = null;
     chatStreamSourceRef.current = null;
     requestStartTimeRef.current = null;
@@ -6121,8 +5779,20 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
   const autoAnswerStartTokenRef = useRef(0);
   const autoAnswerStuckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
+    const prevLength = answerHistoryLengthRef.current;
+    const delta = answerHistory.length - prevLength;
     answerHistoryLengthRef.current = answerHistory.length;
-    setHistoryOffset((prev) => Math.min(prev, Math.max(0, answerHistory.length - 1)));
+    setHistoryOffset((prev) => {
+      // Anchor to the SAME answer as new ones arrive (2026-10-21, user: "when
+      // I am in an old answer it should not update me to new answer"). `prev`
+      // counts backward from the end, so array growth alone shifts which
+      // answer that count points to — re-add the growth delta while actively
+      // viewing history (prev > 0) so the viewed index stays put; offset 0
+      // (viewing live) is deliberately exempt so a fresh answer still shows
+      // live as before. Still clamped for the shrink case (session reset).
+      const next = prev > 0 && delta > 0 ? prev + delta : prev;
+      return Math.min(next, Math.max(0, answerHistory.length - 1));
+    });
   }, [answerHistory.length]);
   const currentAnswerMessage = useMemo(() => {
     if (answerHistory.length === 0) return null;
@@ -6819,56 +6489,6 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
     analytics.trackCommandExecuted('what_to_say');
 
     try {
-      if (directAssistEnabled) {
-        // Direct screenshot requests never trigger automatic page capture. A
-        // deliberate, already-captured page is still consumed once and can ride
-        // alongside the image because the user explicitly attached both.
-        const directPageContext = consumeDirectPageContext();
-        if (directPageContext) {
-          setMessages((prev) => prev.map((message) =>
-            message.id === questionCardId
-              ? {
-                  ...message,
-                  pageContext: {
-                    title: directPageContext.title,
-                    url: directPageContext.url,
-                  },
-                }
-              : message,
-          ));
-        }
-        // The rolling bar is already capped at 8 KiB. Keep the latest few STT
-        // segments so a question split by punctuation/finalization stays intact,
-        // while older meeting discussion cannot become the primary request.
-        const directTranscriptSnapshot = pendingRollingPartialRef.current
-          ? mergeRollingTranscriptPartial(rollingTranscript, pendingRollingPartialRef.current)
-          : rollingTranscript;
-        const interviewerRequest = directTranscriptSnapshot
-          .split('  ·  ')
-          .slice(-4)
-          .join('  ·  ')
-          .trim()
-          .slice(-8192);
-        const hasScreenshots = currentAttachments.length > 0;
-        const directWhatToSayPayload = buildDirectWhatToSayPayload({
-          interviewerRequest,
-          dynamicPromptInstruction,
-          hasScreenshots,
-        });
-        await beginDirectAssist({
-          source: directWhatToSayPayload.source,
-          currentRequest: directWhatToSayPayload.currentRequest,
-          imagePaths: currentAttachments.map((attachment) => attachment.path),
-          pageContext: directPageContext,
-          // When a screenshot is the request surface, retain STT provenance as a
-          // separate untrusted field so main can enforce transcript scope instead
-          // of disguising meeting audio as typed text.
-          transcript: directWhatToSayPayload.transcript,
-          userMessageId: questionCardId,
-        });
-        return;
-      }
-
       // Smart Browser Context v2 — just-in-time auto-attach. If NO manual context
       // is already captured, ask the extension for the best auto context (it only
       // attaches a high-confidence coding page; sensitive/unknown pages are
@@ -6904,18 +6524,12 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
       // ⌘/Ctrl+Shift+Y captures are just as deliberate as a screenshot and
       // still attach alongside (hasManualContext path unchanged).
       if (!hasManualContext && currentAttachments.length === 0) {
-        try {
-          await window.electronAPI.phoneMirrorRequestAutoContext?.();
-        } catch {
-          /* auto-context is best-effort — never block the answer */
-        }
+        // Smart Browser Context v2's auto-attach relied on the companion browser
+        // extension (removed) to supply the active tab's content. There is
+        // nothing to request here now; the guard is kept so manual (Cmd/Ctrl+Y)
+        // captures above are unaffected.
       }
 
-      // Safe to read synchronously right after the await above: the extension's
-      // SW awaits the /dom POST (which fires the `dom-context-received` IPC →
-      // sets window.lastCapturedDOM) BEFORE it emits the `done` ack that resolves
-      // phoneMirrorRequestAutoContext(). So by here, an auto-captured DOM has
-      // already landed — no extra settle delay needed.
       const rawDomContext = (window as any).lastCapturedDOM;
       const domContext =
         typeof rawDomContext === 'string' && rawDomContext.trim().length > 0
@@ -7727,419 +7341,13 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({
     return () => cleanups.forEach((fn) => fn());
   }, [currentModel, queueToken, flushToken]); // Ensure tracking captures correct model
 
-  const handleAnswerNow = async () => {
-    if (isManualRecording) {
-      if (!tryBeginOverlayAction('answer_now')) return;
-      try {
-        // Stop recording - send accumulated voice input to Gemini
-        isRecordingRef.current = false;
-        setIsManualRecording(false);
-        setManualTranscript('');
-
-        // Wait for the final STT flush acknowledgement before snapshotting refs.
-        // Older preloads may never acknowledge, so cap the wait and allow one
-        // short renderer turn for the final transcript IPC to land.
-        try {
-          await Promise.race([
-            window.electronAPI.finalizeMicSTT(),
-            new Promise<void>((resolve) => setTimeout(resolve, 750)),
-          ]);
-          await new Promise<void>((resolve) => setTimeout(resolve, 50));
-        } catch (err) {
-          console.error('[NativelyInterface] Failed to finalize mic STT:', err);
-        }
-
-        const currentAttachments = attachedContext;
-        setAttachedContext([]);
-
-        const question = mergeTranscriptChunks(
-          voiceInputRef.current,
-          manualTranscriptRef.current,
-        ).trim();
-        setVoiceInput('');
-        voiceInputRef.current = '';
-        setManualTranscript('');
-        manualTranscriptRef.current = '';
-
-        if (!question && currentAttachments.length === 0) {
-          if (sttUserStatus === 'failed' && sttUserError) {
-            const errCat = categorizeSttError(sttUserError);
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: genMessageId(),
-                role: 'system',
-                text: `❌ ${errCat.title}: ${errCat.body}`,
-              },
-            ]);
-          } else if (sttUserStatus === 'reconnecting') {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: genMessageId(),
-                role: 'system',
-                text: '⏳ STT is reconnecting, try again in a moment.',
-              },
-            ]);
-          } else {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: genMessageId(),
-                role: 'system',
-                text: '⚠️ No speech detected. Try speaking closer to your microphone.',
-              },
-            ]);
-          }
-          return;
-        }
-
-        const userMessageId = genMessageId();
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: userMessageId,
-            role: 'user',
-            text: question,
-            hasScreenshot: currentAttachments.length > 0,
-            screenshotPreview: currentAttachments[0]?.preview,
-            screenshotPreviews: currentAttachments.map((a) => a.preview).filter(Boolean),
-          },
-        ]);
-
-        setTimeout(() => {
-          messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-        }, 50);
-
-        if (directAssistEnabled) {
-          const directPageContext = consumeDirectPageContext();
-          if (directPageContext) {
-            setMessages((prev) => prev.map((message) =>
-              message.id === userMessageId
-                ? {
-                    ...message,
-                    pageContext: {
-                      title: directPageContext.title,
-                      url: directPageContext.url,
-                    },
-                  }
-                : message,
-            ));
-          }
-          await beginDirectAssist({
-            // A recording turn with no recognized speech is image-only. Mark it
-            // as screenshot input so transcript privacy does not reject a valid
-            // deliberate capture that contains no transcript at all.
-            source: question ? 'stt' : 'screenshot',
-            currentRequest: question || 'Analyze the attached screenshot.',
-            imagePaths: currentAttachments.map((attachment) => attachment.path),
-            pageContext: directPageContext,
-            userMessageId,
-          });
-          return;
-        }
-
-        // A previous turn's RAG answer may still be deferred-draining (see
-        // forceFinalizeStaleRagStream's declaration) — force it to its final
-        // state before this new placeholder can become "the last message".
-        forceFinalizeStaleRagStream();
-        const placeholderId = genMessageId();
-        streamingMsgIdRef.current = placeholderId;
-        streamingIntentRef.current = 'chat';
-        streamingTextRef.current = '';
-        streamingNodeRef.current = null;
-        if (streamingRafRef.current !== null) {
-          cancelAnimationFrame(streamingRafRef.current);
-          streamingRafRef.current = null;
-        }
-        pinAnswerPanel();
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: placeholderId,
-            role: 'system',
-            text: '',
-            intent: 'chat',
-            isStreaming: true,
-          },
-        ]);
-
-        setIsProcessing(true);
-
-        try {
-          let prompt = '';
-
-          if (currentAttachments.length > 0) {
-            prompt = `You are a helper. The user has provided a screenshot and a spoken question/command.
-User said: "${question}"
-
-Instructions:
-1. Analyze the screenshot in the context of what the user said.
-2. Provide a direct, helpful answer.
-3. Be concise.`;
-          } else {
-            const ragResult = await window.electronAPI.ragQueryLive?.(question);
-            if (ragResult?.success) {
-              return;
-            }
-
-            prompt = `You are a real-time interview assistant. The user just repeated or paraphrased a question from their interviewer.
-Instructions:
-1. Extract the core question being asked
-2. Provide a clear, concise, and professional answer that the user can say out loud
-3. Keep the answer conversational but informative (2-4 sentences ideal)
-4. Do NOT include phrases like "The question is..." - just give the answer directly
-5. Format for speaking out loud, not for reading
-
-Provide only the answer, nothing else.`;
-          }
-
-          // R-17: claim the desktop surface BEFORE the round-trip. The stream's
-          // id does not exist until main allocates it, so without a claim a
-          // phone turn still streaming owns the guard and swallows this whole
-          // answer (see chatStreamGuard.mjs). Claiming also evicts that phone
-          // stream from the bubble, which is correct: the user just chose this
-          // surface. The desktop done/error handlers both clear it again.
-          chatStreamIdRef.current = null;
-          chatStreamSourceRef.current = 'desktop';
-          requestStartTimeRef.current = Date.now();
-          await window.electronAPI.streamGeminiChat(
-            question,
-            currentAttachments.length > 0 ? currentAttachments.map((s) => s.path) : undefined,
-            prompt,
-            { skipSystemPrompt: true },
-          );
-        } catch (err) {
-          // R-17: a throw from invoke() never reaches the main process, so no
-          // gemini-stream-error follows and nothing else releases the claim we
-          // took above. Left set, it would pin the guard to 'desktop' and block
-          // every phone turn — the bug this fix removes, inverted.
-          chatStreamIdRef.current = null;
-          chatStreamSourceRef.current = null;
-          setIsProcessing(false);
-          setMessages((prev) => {
-            const last = prev[prev.length - 1];
-            if (last && last.isStreaming && last.text === '') {
-              return prev.slice(0, -1).concat({
-                id: genMessageId(),
-                role: 'system',
-                text: `❌ Error starting stream: ${err}`,
-              });
-            }
-            return [
-              ...prev,
-              {
-                id: genMessageId(),
-                role: 'system',
-                text: `❌ Error: ${err}`,
-              },
-            ];
-          });
-        }
-      } finally {
-        endOverlayAction('answer_now');
-      }
-    } else {
-      // Start recording - reset voice input state
-      setVoiceInput('');
-      voiceInputRef.current = '';
-      setManualTranscript('');
-      isRecordingRef.current = true; // Update ref immediately
-      setIsManualRecording(true);
-
-      // Ensure native audio is connected
-      try {
-        // Native audio is now managed by main process
-        // await window.electronAPI.invoke('native-audio-connect');
-      } catch (err) {
-        // Already connected, that's fine
-      }
-    }
-  };
-
-  const handleManualSubmit = async () => {
-    if (!inputValue.trim() && attachedContext.length === 0) return;
-
-    const rawUserText = inputValue;
-    const userText = inputValue.trim();
-    const nowMs = Date.now();
-    if (manualSubmitInFlightRef.current) return;
-    const last = lastManualSubmitRef.current;
-    if (
-      shouldDedupeManualSubmit({
-        text: userText,
-        lastText: last?.text ?? null,
-        lastAtMs: last?.atMs ?? null,
-        nowMs,
-      })
-    ) {
-      return;
-    }
-    manualSubmitInFlightRef.current = true;
-    lastManualSubmitRef.current = { text: userText, atMs: nowMs };
-
-    const currentAttachments = attachedContext;
-
-    // Clear inputs immediately
-    setInputValue('');
-    setAttachedContext([]);
-
-    // Seal any in-flight streaming rows from a previous turn before we
-    // append the new user message + placeholder. Without this, the rAF
-    // token coalescer (queueToken) can append tokens of the next stream
-    // onto the prior row whenever the streaming intent matches —
-    // surfacing as the next answer starting mid-sentence with leftover
-    // text from the previous turn. Also flush any tokens still pending
-    // in the rAF buffer so they land on the prior row, not the new one.
-    flushToken();
-    tokenBufRef.current.intent = '';
-    tokenBufRef.current.text = '';
-    if (tokenBufRef.current.raf !== null) {
-      cancelAnimationFrame(tokenBufRef.current.raf);
-      tokenBufRef.current.raf = null;
-    }
-    setMessages((prev) =>
-      prev.some((m) => m.isStreaming)
-        ? prev.map((m) => (m.isStreaming ? { ...m, isStreaming: false } : m))
-        : prev,
-    );
-
-    const userMessageId = genMessageId();
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: userMessageId,
-        role: 'user',
-        text: userText || (currentAttachments.length > 0 ? 'Analyze this screenshot' : ''),
-        hasScreenshot: currentAttachments.length > 0,
-        screenshotPreview: currentAttachments[0]?.preview,
-        screenshotPreviews: currentAttachments.map((a) => a.preview).filter(Boolean),
-      },
-    ]);
-
-    // Scroll to bottom when user sends message
-    setTimeout(() => {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }, 50);
-
-    if (directAssistEnabled) {
-      try {
-        const directPageContext = consumeDirectPageContext();
-        if (directPageContext) {
-          setMessages((prev) => prev.map((message) =>
-            message.id === userMessageId
-              ? {
-                  ...message,
-                  pageContext: {
-                    title: directPageContext.title,
-                    url: directPageContext.url,
-                  },
-                }
-              : message,
-          ));
-        }
-        await beginDirectAssist({
-          source: 'typed',
-          // Keep the user's typed instruction unchanged. Only an attachment-only
-          // turn needs a deterministic fallback because it has no text to retain.
-          currentRequest: rawUserText.trim().length > 0
-            ? rawUserText
-            : 'Analyze the attached screenshot.',
-          imagePaths: currentAttachments.map((attachment) => attachment.path),
-          pageContext: directPageContext,
-          userMessageId,
-        });
-      } finally {
-        manualSubmitInFlightRef.current = false;
-      }
-      return;
-    }
-
-    // A previous turn's RAG answer may still be deferred-draining (see
-    // forceFinalizeStaleRagStream's declaration) — force it to its final
-    // state before this new placeholder can become "the last message".
-    forceFinalizeStaleRagStream();
-    // Add placeholder for streaming response — wire queueToken to this row so
-    // the first gemini-stream-token does not spawn a second streaming bubble.
-    const placeholderId = genMessageId();
-    streamingMsgIdRef.current = placeholderId;
-    streamingIntentRef.current = 'chat';
-    streamingTextRef.current = '';
-    streamingNodeRef.current = null;
-    streamingRenderModeRef.current = 'imperative';
-    if (streamingRafRef.current !== null) {
-      cancelAnimationFrame(streamingRafRef.current);
-      streamingRafRef.current = null;
-    }
-    if (streamingCodeRafRef.current !== null) {
-      cancelAnimationFrame(streamingCodeRafRef.current);
-      streamingCodeRafRef.current = null;
-    }
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: placeholderId,
-        role: 'system',
-        text: '',
-        intent: 'chat',
-        isStreaming: true,
-      },
-    ]);
-
-    setIsExpanded(true);
-    setIsProcessing(true);
-    pinAnswerPanel();
-    const conversationContextForSubmit = buildConversationContextFromMessages(messages);
-
-    try {
-      // JIT RAG pre-flight: try to use indexed meeting context first
-      if (currentAttachments.length === 0) {
-        const ragResult = await window.electronAPI.ragQueryLive?.(userText || '');
-        if (ragResult?.success) {
-          // JIT RAG handled it — response streamed via rag:stream-chunk events
-          return;
-        }
-      }
-
-      // Pass imagePath if attached, AND conversation context
-      // R-17: claim the desktop surface before the round-trip (see the note at
-      // the other streamGeminiChat call site).
-      chatStreamIdRef.current = null;
-      chatStreamSourceRef.current = 'desktop';
-      requestStartTimeRef.current = Date.now();
-      await window.electronAPI.streamGeminiChat(
-        userText || 'Analyze this screenshot',
-        currentAttachments.length > 0 ? currentAttachments.map((s) => s.path) : undefined,
-        conversationContextForSubmit, // Pass freshly-derived context so "answer this" works
-      );
-    } catch (err) {
-      // R-17: release the claim taken above — see the note at the other call site.
-      chatStreamIdRef.current = null;
-      chatStreamSourceRef.current = null;
-      setIsProcessing(false);
-      setMessages((prev) => {
-        const last = prev[prev.length - 1];
-        if (last && last.isStreaming && last.text === '') {
-          // remove the empty placeholder
-          return prev.slice(0, -1).concat({
-            id: genMessageId(),
-            role: 'system',
-            text: `❌ Error starting stream: ${err}`,
-          });
-        }
-        return [
-          ...prev,
-          {
-            id: genMessageId(),
-            role: 'system',
-            text: `❌ Error: ${err}`,
-          },
-        ];
-      });
-    } finally {
-      manualSubmitInFlightRef.current = false;
-    }
-  };
+  // Manual chat (typed submit + voice "Answer Now") was removed 2026-10,
+  // along with Direct Assist — the app now only answers automatically from
+  // the live transcript. Both handlers are kept as no-ops rather than fully
+  // deleted so their call sites (input box, Answer Now button, the ref
+  // below) don't need to be individually re-wired.
+  const handleAnswerNow = async () => {};
+  const handleManualSubmit = async () => {};
 
   // Refresh the latest-handler ref on every render so the captured-key
   // listener (mounted with [] deps) calls the CURRENT closure, not a
@@ -9770,15 +8978,6 @@ Provide only the answer, nothing else.`;
                     </span>
                     <button
                       type="button"
-                      aria-label={t("Pick a different browser tab")}
-                      title={t("Capture a different tab")}
-                      className="ml-0.5 rounded-full p-0.5 opacity-60 hover:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 transition-opacity"
-                      onClick={() => { void openTabPicker(); }}
-                    >
-                      <List className="h-2.5 w-2.5" />
-                    </button>
-                    <button
-                      type="button"
                       aria-label={t("Dismiss captured page context")}
                       className="ml-0.5 rounded-full p-0.5 opacity-60 hover:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 transition-opacity"
                       onClick={() => {
@@ -9812,46 +9011,6 @@ Provide only the answer, nothing else.`;
                   </div>
                 )}
               </div>
-              )}
-
-              {/* Multi-tab picker — choose which open browser tab to capture. */}
-              {tabPicker !== null && (
-                <div className="relative no-drag mx-4 mt-1 mb-1 rounded-[12px] border border-white/10 bg-black/30 backdrop-blur-xl p-2 shadow-sm">
-                  <div className="flex items-center justify-between px-1 pb-1.5">
-                    <span className="text-[11px] font-medium overlay-text-primary">
-                      {tabPickerLoading ? t('Finding open tabs…') : t('Pick a tab to capture')}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label={t("Close tab picker")}
-                      className="rounded-full p-0.5 opacity-60 hover:opacity-100 hover:bg-white/10 transition-opacity"
-                      onClick={() => setTabPicker(null)}
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                  {!tabPickerLoading && tabPicker.length === 0 && (
-                    <div className="px-1 py-1 text-[10px] overlay-text-muted">
-                      {t('No capturable tabs — is the browser open and the extension connected?')}
-                    </div>
-                  )}
-                  <div className="flex flex-col gap-0.5 max-h-44 overflow-y-auto">
-                    {tabPicker.map((t) => (
-                      <button
-                        key={t.id}
-                        type="button"
-                        onClick={() => { void pickTab(t.id); }}
-                        className="text-left px-2 py-1.5 rounded-md text-[11px] overlay-text-primary hover:bg-white/10 transition-colors"
-                        title={t.url}
-                      >
-                        <span className="block truncate">{t.title || t.url}</span>
-                        <span className="block truncate text-[9px] overlay-text-muted">
-                          {hostnameFromUrl(t.url) || t.url}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
               )}
 
               {/*
@@ -10213,9 +9372,22 @@ Provide only the answer, nothing else.`;
                   <div className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider overlay-text-muted mb-1">
                     {t('You')}
                     {isViewingAnswerHistory && (
-                      <span className="normal-case tracking-normal text-accent-primary/80">
-                        {t('· viewing previous answer (⌘/Ctrl+↓ for latest)')}
-                      </span>
+                      // One-click jump straight to the latest answer, with a
+                      // count badge (2026-10-21, user: "it should probably
+                      // have a popup number or some button to go to latest
+                      // answer but not auto update it") — historyOffset IS
+                      // already the count of newer answers past this one, so
+                      // no extra tracking is needed. Distinct from the
+                      // step-by-one prev/next arrows below: this always jumps
+                      // all the way to offset 0 in one click.
+                      <button
+                        type="button"
+                        onClick={() => setHistoryOffset(0)}
+                        className="normal-case tracking-normal text-accent-primary/80 hover:text-accent-primary underline-offset-2 hover:underline"
+                        title={t('Jump to latest answer')}
+                      >
+                        {t('· viewing previous answer')} — {historyOffset} {t('newer ↓')} ({t('click or ⌘/Ctrl+↓')})
+                      </button>
                     )}
                   </div>
                   {currentAnswerMessage ? (

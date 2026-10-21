@@ -4,7 +4,7 @@
 // recall) is opt-in (HINDSIGHT_LIVE_TEST=1 + a running server), skipped headless.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { isBackwardLookingQuery } from '../../../dist-electron/electron/intelligence/ContextRouter.js';
+import { isBackwardLookingQuery } from '../../../dist-electron/electron/intelligence/backwardLookingQuery.js';
 import { HindsightClientAdapter } from '../../../dist-electron/electron/intelligence/memory/HindsightClientAdapter.js';
 
 const LIVE = process.env.HINDSIGHT_LIVE_TEST === '1';

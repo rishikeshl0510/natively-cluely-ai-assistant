@@ -13,8 +13,6 @@ export interface DynamicActionEvidenceRef {
 export interface DynamicActionPayload {
   id: string
   sessionId: string
-  modeId: string
-  modeTemplateType: string
   type: string
   label: string
   description?: string
@@ -32,52 +30,6 @@ export interface DynamicActionPayload {
   }
 }
 
-export type DirectAssistSource = 'typed' | 'stt' | 'screenshot'
-
-export interface DirectAssistRequest {
-  requestId: string
-  source: DirectAssistSource
-  currentRequest: string
-  skillId?: string
-  manualContext?: string
-  referenceContext?: string
-  pageContext?: { dom?: string; ocr?: string; url?: string; title?: string } | null
-  history?: Array<{
-    role: 'user' | 'assistant'
-    content: string
-    /** Screenshots that turn was sent with, so a follow-up question can still
-     *  see them. Main re-validates each path and silently skips any the
-     *  screenshot queue has unlinked. */
-    imagePaths?: string[]
-  }>
-  transcript?: string
-  imagePaths?: string[]
-  requestedLanguage?: string
-  requestedFormat?: string
-  maxContextChars?: number
-}
-
-export interface DirectAssistError {
-  code: string
-  message: string
-  retryable: boolean
-}
-
-export type DirectAssistEvent =
-  | { type: 'start'; requestId: string; provider: string; model: string; trimmedFields: string[]; shortenedFields: string[] }
-  | { type: 'delta'; requestId: string; sequence: number; text: string }
-  | {
-      type: 'provider_switch'
-      requestId: string
-      /** SNAPSHOT of the delta counter, never a slot of its own — always 0. */
-      sequence: number
-      from: { provider: string; model: string }
-      to: { provider: string; model: string }
-      reason: string
-    }
-  | { type: 'done'; requestId: string; sequence: number; provider: string; model: string; fullText?: string }
-  | { type: 'error'; requestId: string; sequence: number; partial: boolean; error: DirectAssistError }
-  | { type: 'cancel'; requestId: string; sequence: number }
 
 export interface ElectronAPI {
   updateContentDimensions: (dimensions: {
@@ -225,6 +177,8 @@ export interface ElectronAPI {
   // API Key Management
   setGeminiApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>
   setGroqApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>
+  /** Judge-gate key (electron/intelligence/autoAnswer/JevGate.ts), not an answer-generation provider. */
+  setJevApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>
   setOpenaiApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>
   setClaudeApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>
   setDeepseekApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>
@@ -273,7 +227,7 @@ export interface ElectronAPI {
   // bridge. Four user-facing categories over five server-side meters.
   getNativelyUsage: (force?: boolean) => Promise<import('./nativelyUsage').NativelyUsageResponse>
   getNativelyPlans: () => Promise<import('./nativelyUsage').NativelyPlansResponse>
-  getStoredCredentials: () => Promise<{ hasNativelyKey?: boolean; hasGeminiKey: boolean; hasGroqKey: boolean; hasOpenaiKey: boolean; hasClaudeKey: boolean; hasDeepseekKey: boolean; hasNvidiaNimKey?: boolean; hasLitellmBaseURL?: boolean; litellmBaseURL?: string | null; litellmMaxTokens?: number | null; googleServiceAccountPath: string | null; sttProvider: 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'natively'; hasSttGroqKey: boolean; hasSttOpenaiKey: boolean; hasDeepgramKey: boolean; hasElevenLabsKey: boolean; hasAzureKey: boolean; azureRegion: string; hasIbmWatsonKey: boolean; ibmWatsonRegion: string; groqSttModel?: string; hasSonioxKey?: boolean; hasTavilyKey?: boolean; geminiPreferredModel?: string; groqPreferredModel?: string; openaiPreferredModel?: string; claudePreferredModel?: string; deepseekPreferredModel?: string; nvidia_nimPreferredModel?: string; litellmPreferredModel?: string; disabledProviders?: string[]; cloudEnabledModels?: Record<string, string[]>; sttGroqKey?: string; sttOpenaiKey?: string; sttDeepgramKey?: string; sttElevenLabsKey?: string; sttAzureKey?: string; sttIbmKey?: string; sttSonioxKey?: string; openAiSttBaseUrl?: string }>
+  getStoredCredentials: () => Promise<{ hasNativelyKey?: boolean; hasGeminiKey: boolean; hasGroqKey: boolean; hasJevKey: boolean; hasOpenaiKey: boolean; hasClaudeKey: boolean; hasDeepseekKey: boolean; hasNvidiaNimKey?: boolean; hasLitellmBaseURL?: boolean; litellmBaseURL?: string | null; litellmMaxTokens?: number | null; googleServiceAccountPath: string | null; sttProvider: 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'natively'; hasSttGroqKey: boolean; hasSttOpenaiKey: boolean; hasDeepgramKey: boolean; hasElevenLabsKey: boolean; hasAzureKey: boolean; azureRegion: string; hasIbmWatsonKey: boolean; ibmWatsonRegion: string; groqSttModel?: string; hasSonioxKey?: boolean; hasTavilyKey?: boolean; geminiPreferredModel?: string; groqPreferredModel?: string; openaiPreferredModel?: string; claudePreferredModel?: string; deepseekPreferredModel?: string; nvidia_nimPreferredModel?: string; litellmPreferredModel?: string; disabledProviders?: string[]; cloudEnabledModels?: Record<string, string[]>; sttGroqKey?: string; sttOpenaiKey?: string; sttDeepgramKey?: string; sttElevenLabsKey?: string; sttAzureKey?: string; sttIbmKey?: string; sttSonioxKey?: string; openAiSttBaseUrl?: string }>
   // R-10 resolution flow: ambiguous credential stores (names + last-4 only; null when nothing to resolve).
   getAmbiguousCredentialStores: () => Promise<{
     keyring: { keys: { name: string; last4: string }[]; mtimeIso: string | null };
@@ -375,16 +329,6 @@ export interface ElectronAPI {
     imageCount?: number;
     usedImageInput?: boolean;
   }>
-  startDirectAssist: (request: DirectAssistRequest) => Promise<{
-    accepted: boolean
-    requestId: string
-    error?: DirectAssistError
-  }>
-  cancelDirectAssist: (
-    requestId: string,
-    source?: DirectAssistSource
-  ) => Promise<{ success: boolean; cancelled: boolean; error?: string }>
-  onDirectAssistEvent: (callback: (event: DirectAssistEvent) => void) => () => void
   generateClarify: () => Promise<{ clarification: string | null }>
   generateCodeHint: (imagePaths?: string[], problemStatement?: string) => Promise<{ hint: string | null }>
   generateBrainstorm: (imagePaths?: string[], problemStatement?: string) => Promise<{ script: string | null }>
@@ -399,30 +343,18 @@ export interface ElectronAPI {
   getActionButtonMode: () => Promise<'recap' | 'brainstorm'>
   setActionButtonMode: (mode: 'recap' | 'brainstorm') => Promise<{ success: boolean }>
   onActionButtonModeChanged: (callback: (mode: 'recap' | 'brainstorm') => void) => () => void
-  onModeChanged: (callback: (data: { id: string | null; name: string | null; fileCount?: number; indexedCount?: number }) => void) => () => void
 
-  // Modes
-  modesGetAll: () => Promise<Array<{ id: string; name: string; templateType: string; customContext: string; isActive: boolean; createdAt: string; referenceFileCount: number }>>
-  modesGetActive: () => Promise<{ id: string; name: string; templateType: string; customContext: string; isActive: boolean; createdAt: string } | null>
-  modesCreate: (params: { name: string; templateType: string }) => Promise<{ success: boolean; mode?: any; error?: string }>
-  modesGenerateFromBrief: (params: { brief: string; requiresGrounding?: boolean; templateHint?: string; key?: string; persist?: boolean }) => Promise<{ success: boolean; mode?: any; draft?: any; attempts?: number; issues?: any[]; persisted?: boolean; error?: string }>
   e2eInvoke: (channel: string, ...args: any[]) => Promise<any>
-  modesUpdate: (id: string, updates: { name?: string; templateType?: string; customContext?: string; sourceContract?: any }) => Promise<{ success: boolean; error?: string }>
-  modesGetSourceContract: (modeId: string) => Promise<any>
-  modesDelete: (id: string) => Promise<{ success: boolean; error?: string }>
-  modesSetActive: (id: string | null) => Promise<{ success: boolean; error?: string }>
-  modesGetReferenceFiles: (modeId: string) => Promise<Array<{ id: string; modeId: string; fileName: string; content: string; createdAt: string }>>
-  modesUploadReferenceFile: (modeId: string) => Promise<{ success: boolean; file?: any; cancelled?: boolean; error?: string }>
-  modesDeleteReferenceFile: (id: string) => Promise<{ success: boolean; error?: string }>
-  modesGetReferenceFileStatus: (modeId: string) => Promise<{ success: boolean; statuses?: Array<{ fileId: string; fileName: string; status: string; chunkCount: number }>; error?: string }>
-  onModeFileIndexStatus: (callback: (data: { modeId: string; fileId: string; phase: 'indexing' | 'done' }) => void) => () => void
-  // Free-tier "Interview Knowledge" (docs/specs/oss-knowledge-rag-spec.md) — separate from the modesXxx bindings above; never gated.
+  /** Context Intelligence V3 status; renderer reads v3Enabled to hide legacy toggles. */
+  answerPolicyGet?: () => Promise<{ v3Enabled: boolean; offered: boolean }>
+  // Free-tier "Interview Knowledge" (docs/specs/oss-knowledge-rag-spec.md) — never gated.
   knowledgeDocAddText: (params: { title: string; content: string; collectionId?: string | null; docType?: string }) => Promise<{ success: boolean; doc?: { id: string; title: string; content: string; contentSha256: string; source: string; createdAt: string; collectionId: string | null; docType: string }; error?: string }>
   knowledgeDocAddFile: (params?: { collectionId?: string | null; docType?: string }) => Promise<{ success: boolean; doc?: { id: string; title: string; content: string; contentSha256: string; source: string; createdAt: string; collectionId: string | null; docType: string }; cancelled?: boolean; error?: string }>
   knowledgeDocAddFolder: (params?: { collectionId?: string | null }) => Promise<{ success: boolean; added?: number; skipped?: number; errors?: Array<{ path: string; reason: string }>; cancelled?: boolean; error?: string }>
   knowledgeDocList: (collectionId?: string | null) => Promise<{ success: boolean; docs: Array<{ id: string; title: string; content: string; contentSha256: string; source: string; createdAt: string; collectionId: string | null; docType: string }>; error?: string }>
   knowledgeDocGet: (id: string) => Promise<{ success: boolean; doc?: { id: string; title: string; content: string; contentSha256: string; source: string; createdAt: string; collectionId: string | null; docType: string }; error?: string }>
   knowledgeDocDelete: (id: string) => Promise<{ success: boolean; error?: string }>
+  knowledgeDocSetCollection: (id: string, collectionId: string | null) => Promise<{ success: boolean; error?: string }>
   knowledgeDocGetStatus: (id: string) => Promise<{ success: boolean; status: string; chunkCount: number; error?: string }>
   knowledgeCollectionCreate: (params: { name: string; interviewerName?: string; contextNotes?: string }) => Promise<{ success: boolean; collection?: { id: string; name: string; interviewerName: string | null; contextNotes: string | null; createdAt: string }; error?: string }>
   knowledgeCollectionList: () => Promise<{ success: boolean; collections: Array<{ id: string; name: string; interviewerName: string | null; contextNotes: string | null; createdAt: string }>; error?: string }>
@@ -431,10 +363,6 @@ export interface ElectronAPI {
   knowledgeCollectionGetActive: () => Promise<{ success: boolean; activeCollectionId: string | null; error?: string }>
   knowledgeCollectionSetActive: (id: string | null) => Promise<{ success: boolean; error?: string }>
   onKnowledgeIndexProgress: (callback: (data: { fileId: string; status: string; startedAt?: number; finishedAt?: number; error?: string }) => void) => () => void
-  knowledgeListPacks: (modeId: string) => Promise<{ success: boolean; packs: Array<{ id: string; sourceId: string; fileName: string; cardCount: number; entityCount: number; relationCount: number; packVersion: number; updatedAt: string }>; error?: string }>
-  knowledgeGetPack: (fileId: string) => Promise<{ success: boolean; pack: any | null; error?: string }>
-  knowledgeRegeneratePack: (params: { fileId: string; modeId: string; fileName: string }) => Promise<{ success: boolean; status?: string; pack?: any; error?: string }>
-  knowledgeExportPack: (fileId: string) => Promise<{ success: boolean; cancelled?: boolean; exportedFileCount?: number; destRoot?: string; error?: string }>
   knowledgeEditCard: (params: { cardId: string; title?: string; body?: string; entities?: string[]; tags?: string[] }) => Promise<{ success: boolean; card?: any; error?: string }>
   knowledgeApproveCard: (cardId: string) => Promise<{ success: boolean; card?: any; error?: string }>
   knowledgeRejectCard: (cardId: string) => Promise<{ success: boolean; card?: any; error?: string }>
@@ -447,11 +375,6 @@ export interface ElectronAPI {
   providerPerformanceCalibrate?: () => Promise<any>;
 
   knowledgeGetCardHistory: (cardId: string) => Promise<{ success: boolean; versions: any[]; error?: string }>
-  modesGetNoteSections: (modeId: string) => Promise<Array<{ id: string; modeId: string; title: string; description: string; sortOrder: number }>>
-  modesAddNoteSection: (modeId: string, title: string, description: string) => Promise<{ success: boolean; section?: any; error?: string }>
-  modesUpdateNoteSection: (id: string, updates: { title?: string; description?: string }) => Promise<{ success: boolean; error?: string }>
-  modesDeleteNoteSection: (id: string) => Promise<{ success: boolean; error?: string }>
-  modesRemoveAllNoteSections: (modeId: string) => Promise<{ success: boolean; error?: string }>
 
   // Meeting Lifecycle
   startMeeting: (metadata?: any) => Promise<{ success: boolean; error?: string; code?: string }>
@@ -646,7 +569,7 @@ export interface ElectronAPI {
   testHindsightConnection: () => Promise<{ healthy: boolean; error?: string }>
   updateMeetingTitle: (id: string, title: string) => Promise<boolean>
   updateMeetingSummary: (id: string, updates: { overview?: string, actionItems?: string[], keyPoints?: string[], actionItemsTitle?: string, keyPointsTitle?: string }) => Promise<boolean>
-  regenerateMeetingSummary: (id: string, opts?: { templateType?: string; tone?: 'professional' | 'warm' | 'concise' | 'friendly' }) => Promise<{ success: boolean; error?: string }>
+  regenerateMeetingSummary: (id: string, opts?: { tone?: 'professional' | 'warm' | 'concise' | 'friendly' }) => Promise<{ success: boolean; error?: string }>
   regenerateMeetingFollowUp: (id: string, tone?: 'professional' | 'warm' | 'concise' | 'friendly') => Promise<{ success: boolean; error?: string }>
   updateMeetingSpeakerLabels: (id: string, labels: Record<string, string>) => Promise<{ success: boolean; labels?: Record<string, string>; error?: string }>
   deleteMeeting: (id: string) => Promise<boolean>
@@ -694,17 +617,12 @@ export interface ElectronAPI {
   // Session Management
   onSessionReset: (callback: () => void) => () => void;
 
-  // Streaming listeners
-  streamGeminiChat: (message: string, imagePaths?: string[], context?: string, options?: { skipSystemPrompt?: boolean, ignoreKnowledgeMode?: boolean }) => Promise<void>
+  // Streaming listeners. Manual chat's send/cancel actions were removed
+  // 2026-10; these on*-listener bindings stay because phone-mirror chat still
+  // streams tokens over the same IPC channels (source: 'phone'/'phone-mirror').
   onGeminiStreamToken: (callback: (token: string, meta?: { streamId?: number }) => void) => () => void
   onGeminiStreamDone: (callback: (data?: { finalText?: string; streamId?: number; citations?: Array<{ sourceId: string; fileName: string; text: string }> }) => void) => () => void
   onGeminiStreamError: (callback: (error: string, meta?: { streamId?: number | null; source?: string }) => void) => () => void;
-
-  // NOTE: onSkillsChanged broadcast subscription was removed. Skills are
-  // toggled only via delete; the picker refreshes on Settings unmount, and
-  // the overlay fetches its own copy on mount. Add a broadcast here if/when
-  // a future "skill changed" event needs to cross surfaces live.
-  cancelChatStream: () => void;
 
   // Model Management
   getDefaultModel: () => Promise<{ model: string }>;
@@ -927,13 +845,6 @@ export interface ElectronAPI {
   setAmbientChatEnabled: (enabled: boolean) => Promise<{ success: boolean }>;
   getAutoAnswerEnabled: () => Promise<boolean>;
   setAutoAnswerEnabled: (enabled: boolean) => Promise<{ success: boolean; error?: string }>;
-  getDirectAssistEnabled: () => Promise<boolean>;
-  setDirectAssistEnabled: (enabled: boolean) => Promise<{ success: boolean; error?: string }>;
-  onDirectAssistEnabledChanged: (callback: (enabled: boolean) => void) => () => void;
-  getDirectAssistFallbackEnabled: () => Promise<boolean>;
-  setDirectAssistFallbackEnabled: (enabled: boolean) => Promise<{ success: boolean; error?: string }>;
-  onDirectAssistFallbackEnabledChanged: (callback: (enabled: boolean) => void) => () => void;
-
   getCodeVerification: () => Promise<boolean>;
   setCodeVerification: (enabled: boolean) => Promise<{ success: boolean }>;
   getMeetingRetention: () => Promise<'forever' | '7d' | '30d' | 'never'>;
@@ -992,6 +903,16 @@ export interface ElectronAPI {
   // users who don't want a skill delete it instead.
   skillsDelete: (id: string) => Promise<{ success: boolean; error?: string }>;
   skillsSetEnabled: (id: string, enabled: boolean) => Promise<{ success: boolean; error?: string }>;
+  /** Setup/readiness status of mcp-server/ — NOT a live "is it connected right now" signal; Natively has no visibility into the stdio client's own connection state. */
+  getMcpServerStatus: () => Promise<{
+    installed: boolean;
+    entryExists?: boolean;
+    depsInstalled?: boolean;
+    version?: string | null;
+    entryPath?: string;
+    reason?: string;
+    tools: Array<{ name: string; description: string }>;
+  }>;
   // Skill upload — step-3 wiring. `skillsUpload(payload, { autoInstall: true })`
   // is a one-shot validate+install; `skillsPreview(payload)` always sets
   // `autoInstall: false` so the renderer can show a confirm card first.
@@ -1008,14 +929,6 @@ export interface ElectronAPI {
   phoneMirrorSetLan: (exposeOnLan: boolean) => Promise<PhoneMirrorInfo | { error: string }>;
   phoneMirrorSetAnswersOnly: (answersOnly: boolean) => Promise<PhoneMirrorInfo | { error: string }>;
   phoneMirrorRotateToken: () => Promise<PhoneMirrorInfo | { error: string }>;
-  // Arm the 60s one-click pairing window for the companion browser extension.
-  phoneMirrorArmExtension: () => Promise<{ armedMs: number } | { error: string }>;
-  phoneMirrorListTabs: () => Promise<{ tabs: Array<{ id: number; title: string; url: string }>; error?: string }>;
-  phoneMirrorCaptureTab: (tabId: number) => Promise<{ ok: boolean; reason?: string }>;
-  // Smart Browser Context v2 — pre-answer auto-context pull. Resolves attached:true
-  // when a coding page was auto-attached (arrives via onDomContextReceived), else
-  // attached:false (answer proceeds without browser context).
-  phoneMirrorRequestAutoContext: () => Promise<{ attached: boolean; reason?: string; category?: string }>;
   // Smart Browser Context v2 — auto-capture settings.
   browserContextGetSettings: () => Promise<BrowserContextSettings | { error: string }>;
   browserContextSetSettings: (
@@ -1261,13 +1174,10 @@ export interface PhoneMirrorInfo {
   loopbackUrl: string | null;
   primaryUrl: string | null;
   lanUrls: string[];
-  /** Phone (LAN) token — embedded in the QR/pairing URL. Not the extension token. */
+  /** Phone (LAN) token — embedded in the QR/pairing URL. */
   token: string | null;
-  /** Loopback-scoped extension token — used for the manual `port:extToken` pairing string. */
-  extToken: string | null;
   qrDataUrl: string | null;
   clients: number;
-  extensionConnected: boolean;
   /** Resolved bind host — '127.0.0.1' for loopback-only, '0.0.0.0' when LAN-exposed. */
   bindAddress: string;
 }

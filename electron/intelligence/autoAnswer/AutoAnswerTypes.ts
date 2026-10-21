@@ -157,7 +157,9 @@ export type AutoAnswerSkipReason =
     // down; 'tripped' is the one dispatch that itself crossed the threshold
     // and caused the breaker to open.
     | 'circuit_breaker_open'
-    | 'circuit_breaker_tripped';
+    | 'circuit_breaker_tripped'
+    /** A confident "no" from the Jev pre-judge gate (JevGate.ts) — see onStoppage's own comment on why this is additive, never overriding a "yes" from anything else. */
+    | 'jev_gate_no';
 
 /** The ternary policy output (V3 Amendment 4) plus the orthogonal V2 actions. */
 export type AutoAnswerPolicyAction = 'auto' | 'offer' | 'silent' | 'wait' | 'speculate' | 'queue';

@@ -2268,6 +2268,14 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
     const [claudeApiKey, setClaudeApiKey] = useState('');
     const [deepseekApiKey, setDeepseekApiKey] = useState('');
     const [nvidiaNimApiKey, setNvidiaNimApiKey] = useState('');
+    // --- Jev judge-gate key (electron/intelligence/autoAnswer/JevGate.ts) ---
+    // Deliberately NOT in keyFields/CLOUD_PROVIDERS: Jev never generates an
+    // answer, it only speeds up the auto-answer trigger decision, so it gets
+    // its own small field rather than a full model-provider card.
+    const [jevApiKey, setJevApiKey] = useState('');
+    const [hasJevKey, setHasJevKey] = useState(false);
+    const [jevSaving, setJevSaving] = useState(false);
+    const [jevSaved, setJevSaved] = useState(false);
     /**
      * The active speech provider, so the remove-key confirmation can warn when
      * the NVIDIA key it is about to delete is ALSO the one speech is using —
@@ -2498,6 +2506,7 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
                         natively: creds.hasNativelyKey || false
                     });
                     setActiveSttProvider((creds as any).sttProvider || 'none');
+                    setHasJevKey((creds as any).hasJevKey || false);
                     // Prefill stored LiteLLM config so re-saving doesn't silently reset it.
                     // (baseURL is config, not a secret; the key stays masked/blank = keep.)
                     // Also clear the fields when another window removes the proxy.
@@ -2558,12 +2567,6 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
                     setDefaultModel(result.model);
                 }
 
-                const directEnabled = await window.electronAPI?.getDirectAssistEnabled?.();
-                setDirectAssistEnabled(directEnabled === true);
-
-                const directFallbackEnabled = await window.electronAPI?.getDirectAssistFallbackEnabled?.();
-                setDirectAssistFallbackEnabled(directFallbackEnabled !== false);
-
                 // Check Ollama
                 checkOllama();
 
@@ -2586,18 +2589,6 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
             unsubs.push(window.electronAPI.onGroqFastTextChanged((enabled: boolean) => {
                 setFastResponseMode(enabled);
                 localStorage.setItem('natively_groq_fast_text', String(enabled));
-            }));
-        }
-        if (window.electronAPI?.onDirectAssistEnabledChanged) {
-            unsubs.push(window.electronAPI.onDirectAssistEnabledChanged((enabled: boolean) => {
-                setDirectAssistEnabled(enabled === true);
-                setDirectAssistError('');
-            }));
-        }
-        if (window.electronAPI?.onDirectAssistFallbackEnabledChanged) {
-            unsubs.push(window.electronAPI.onDirectAssistFallbackEnabledChanged((enabled: boolean) => {
-                setDirectAssistFallbackEnabled(enabled !== false);
-                setDirectAssistFallbackError('');
             }));
         }
         if (window.electronAPI?.onCredentialsChanged) {
@@ -3345,6 +3336,41 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
         }
     };
 
+    // Jev (electron/intelligence/autoAnswer/JevGate.ts): a single optional key,
+    // kept off the shared ProviderCard/savingStatus/hasStoredKey records (those
+    // are typed to CloudProviderId, which Jev deliberately is not — it never
+    // generates an answer, see the useState declarations above).
+    const handleSaveJev = async () => {
+        const key = jevApiKey.trim();
+        if (!key) return;
+        setJevSaving(true);
+        try {
+            const result = await window.electronAPI.setJevApiKey(key);
+            if (result?.success) {
+                setHasJevKey(true);
+                setJevApiKey('');
+                setJevSaved(true);
+                setTimeout(() => setJevSaved(false), 2000);
+            }
+        } catch (e) {
+            console.error('Failed to save Jev API key:', e);
+        } finally {
+            setJevSaving(false);
+        }
+    };
+
+    const handleClearJev = async () => {
+        try {
+            const result = await window.electronAPI.setJevApiKey('');
+            if (result?.success) {
+                setHasJevKey(false);
+                setJevApiKey('');
+            }
+        } catch (e) {
+            console.error('Failed to clear Jev API key:', e);
+        }
+    };
+
     // LiteLLM needs three fields (baseURL + optional key + optional max-tokens),
     // so it can't use the single-key ProviderCard contract. baseURL is required
     // to enable the proxy; maxTokens empty → backend default (8192).
@@ -3707,90 +3733,6 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
                             </div>
                         )}
                     </div>
-                </div>
-
-            <div className="aip-card p-5 flex items-center justify-between gap-4">
-                    <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                            <label className="block text-xs font-medium uppercase tracking-wide mb-0 aip-hero">{t('Direct Assist')}</label>
-                            <AipBadge tone="info" label={t('Beta')} />
-                        </div>
-                        <p className="text-[10px] aip-muted mt-0.5">
-                            {t('Sends your current typed, spoken, screenshot, and page input straight to the active model without meeting retrieval or answer rewriting.')}
-                        </p>
-                        {directAssistError && (
-                            <p className="text-[10px] aip-danger-fg mt-1" role="alert">{directAssistError}</p>
-                        )}
-                    </div>
-                    <AipSwitch
-                        checked={directAssistEnabled}
-                        disabled={directAssistBusy}
-                        label={t('Direct Assist')}
-                        onChange={async () => {
-                            if (directAssistBusy) return;
-                            const previous = directAssistEnabled;
-                            const next = !previous;
-                            setDirectAssistBusy(true);
-                            setDirectAssistError('');
-                            setDirectAssistEnabled(next);
-                            try {
-                                const result = await window.electronAPI?.setDirectAssistEnabled?.(next);
-                                if (!result?.success) {
-                                    setDirectAssistEnabled(previous);
-                                    setDirectAssistError(result?.error || t('Could not update Direct Assist.'));
-                                }
-                            } catch (error) {
-                                setDirectAssistEnabled(previous);
-                                setDirectAssistError(
-                                    error instanceof Error ? error.message : t('Could not update Direct Assist.'),
-                                );
-                            } finally {
-                                setDirectAssistBusy(false);
-                            }
-                        }}
-                    />
-                </div>
-
-            <div
-                    className={`aip-card p-5 flex items-center justify-between gap-4 ${!directAssistEnabled ? 'opacity-50 grayscale' : ''}`}
-                    title={!directAssistEnabled ? t('Requires Direct Assist to be enabled') : ''}
-                >
-                    <div className="flex-1 min-w-0">
-                        <label className="block text-xs font-medium uppercase tracking-wide mb-0 aip-hero">{t('Fall back to another provider')}</label>
-                        <p className="text-[10px] aip-muted mt-0.5">
-                            {t('If a Direct Assist provider fails, automatically retry with another configured provider instead of showing an error. Every switch is shown in the UI.')}
-                        </p>
-                        {directAssistFallbackError && (
-                            <p className="text-[10px] aip-danger-fg mt-1" role="alert">{directAssistFallbackError}</p>
-                        )}
-                    </div>
-                    <AipSwitch
-                        checked={directAssistFallbackEnabled}
-                        disabled={directAssistFallbackBusy || !directAssistEnabled}
-                        label={t('Fall back to another provider')}
-                        onChange={async () => {
-                            if (directAssistFallbackBusy || !directAssistEnabled) return;
-                            const previous = directAssistFallbackEnabled;
-                            const next = !previous;
-                            setDirectAssistFallbackBusy(true);
-                            setDirectAssistFallbackError('');
-                            setDirectAssistFallbackEnabled(next);
-                            try {
-                                const result = await window.electronAPI?.setDirectAssistFallbackEnabled?.(next);
-                                if (!result?.success) {
-                                    setDirectAssistFallbackEnabled(previous);
-                                    setDirectAssistFallbackError(result?.error || t('Could not update Direct Assist fallback.'));
-                                }
-                            } catch (error) {
-                                setDirectAssistFallbackEnabled(previous);
-                                setDirectAssistFallbackError(
-                                    error instanceof Error ? error.message : t('Could not update Direct Assist fallback.'),
-                                );
-                            } finally {
-                                setDirectAssistFallbackBusy(false);
-                            }
-                        }}
-                    />
                 </div>
 
 <div
@@ -4429,6 +4371,61 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
                                 />
                             )}
                         </div>
+                    </div>
+                </div>
+            </div>
+
+            {/* Jev — fast judge-gate for the auto-answer trigger, NOT an answer-
+                generation provider (no model list, no "Active Model" — it never
+                answers anything). Deliberately its own small card rather than a
+                CLOUD_PROVIDERS entry, so it can't be mistaken for a model choice. */}
+            <div className="space-y-5">
+                <div className="aip-card p-5 space-y-4">
+                    <div className="flex items-center justify-between">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                            <AipProviderMark provider="jev" name="Jev" className="mt-0.5" />
+                            <div className="min-w-0">
+                                <label className="block text-xs font-bold aip-hero mb-0">{t('Jev Judge Gate (optional)')}</label>
+                                <p className="text-[10px] aip-muted">
+                                    {t('Speeds up the auto-answer trigger decision — not an answer-generation provider. Falls back to existing behavior when unset.')}{' '}
+                                    <a href="https://typesafe.ai" target="_blank" rel="noreferrer" className="aip-link">{t('Get a key')}</a>
+                                </p>
+                            </div>
+                        </div>
+                        {hasJevKey && <AipBadge tone="ok" label={t('Configured')} />}
+                    </div>
+
+                    <label className="space-y-1 block min-w-0">
+                        <span className="aip-label">{t('API Key')}</span>
+                        <input
+                            type="password"
+                            value={jevApiKey}
+                            onChange={e => setJevApiKey(e.target.value)}
+                            data-mono="true"
+                            className="aip-input"
+                            placeholder={hasJevKey ? t('•••••••• (leave blank to keep)') : t('Jev API key')}
+                        />
+                    </label>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                        <button
+                            type="button"
+                            onClick={handleSaveJev}
+                            disabled={!jevApiKey.trim() || jevSaving}
+                            className="aip-btn min-w-[92px]"
+                            data-variant="accent"
+                        >
+                            {jevSaving
+                                ? <><Loader2 size={12} strokeWidth={1.75} className="aip-spinner" /> {t('Saving…')}</>
+                                : jevSaved
+                                    ? <><Check size={12} strokeWidth={2} className="aip-check" /> {t('Saved')}</>
+                                    : t('Save')}
+                        </button>
+                        {hasJevKey && (
+                            <button type="button" onClick={handleClearJev} className="aip-btn" data-variant="ghost">
+                                {t('Remove')}
+                            </button>
+                        )}
                     </div>
                 </div>
             </div>

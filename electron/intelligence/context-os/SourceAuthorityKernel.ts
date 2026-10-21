@@ -44,9 +44,7 @@ import type { TurnSourceDecision } from '../../llm/turnSourceDecision';
 export interface BuildTurnContractInput {
   surface: TurnSurface;
   question: string;
-  activeModeId: string | null;
-  activeModeName?: string | null;
-  /** From buildCustomModeExecutionContract(...).sourceAuthority — the MODE decides. */
+  /** The turn's source authority ('ask_if_ambiguous' when the caller has none). */
   sourceAuthority: SourceAuthority;
   answerShape: AnswerShape;
   voicePerspective: VoicePerspective;
@@ -215,8 +213,6 @@ export class SourceAuthorityKernel {
     return {
       turnId: input.turnId ?? randomUUID(),
       surface: input.surface,
-      activeModeId: input.activeModeId,
-      activeModeName: input.activeModeName ?? null,
       answerShape: input.answerShape,
       sourceOwner,
       requestedProperty,
@@ -350,9 +346,9 @@ export class SourceAuthorityKernel {
     const caps = this.baseInstructionCapabilities();
     for (const kind of decision.allowedEvidenceKinds) {
       if (kind === 'reference_files') {
-        caps.push(capability('mode_reference_file', 'evidence', decision.reasonCode, input.activeModeId));
-        caps.push(capability('mode_reference_chunk', 'evidence', decision.reasonCode, input.activeModeId));
-        caps.push(capability('okf_document_card', 'evidence', decision.reasonCode, input.activeModeId));
+        caps.push(capability('mode_reference_file', 'evidence', decision.reasonCode));
+        caps.push(capability('mode_reference_chunk', 'evidence', decision.reasonCode));
+        caps.push(capability('okf_document_card', 'evidence', decision.reasonCode));
       } else if (kind === 'profile_resume') {
         caps.push(capability('profile_resume', 'evidence', decision.reasonCode));
         // OKF profile cards are sourced from profile_resume text. A JD-only
@@ -371,7 +367,7 @@ export class SourceAuthorityKernel {
       } else if (kind === 'live_transcript') {
         caps.push(capability('live_transcript', 'evidence', decision.reasonCode));
       } else if (kind === 'meeting_rag') {
-        caps.push(capability('meeting_rag_chunk', 'evidence', decision.reasonCode, input.activeModeId));
+        caps.push(capability('meeting_rag_chunk', 'evidence', decision.reasonCode));
       }
     }
     if (decision.owner !== 'unknown' && decision.owner !== 'clarify') {
@@ -397,9 +393,9 @@ export class SourceAuthorityKernel {
     const caps: SourceCapability[] = this.baseInstructionCapabilities();
 
     if (sourceOwner === 'reference_files') {
-      caps.push(capability('mode_reference_file', 'evidence', 'reference files own this turn', input.activeModeId));
-      caps.push(capability('mode_reference_chunk', 'evidence', 'reference chunks own this turn', input.activeModeId));
-      caps.push(capability('okf_document_card', 'evidence', 'document OKF cards support reference file answers', input.activeModeId));
+      caps.push(capability('mode_reference_file', 'evidence', 'reference files own this turn'));
+      caps.push(capability('mode_reference_chunk', 'evidence', 'reference chunks own this turn'));
+      caps.push(capability('okf_document_card', 'evidence', 'document OKF cards support reference file answers'));
       if (input.hasLiveTranscript) {
         // In reference_files_plus_transcript the transcript is a peer evidence
         // source; in reference_files_only it may only resolve pronouns.
@@ -443,7 +439,7 @@ export class SourceAuthorityKernel {
 
     if (sourceOwner === 'transcript') {
       caps.push(capability('live_transcript', 'evidence', 'transcript owns this turn'));
-      caps.push(capability('meeting_rag_chunk', 'evidence', 'meeting RAG supports transcript turn', input.activeModeId));
+      caps.push(capability('meeting_rag_chunk', 'evidence', 'meeting RAG supports transcript turn'));
       caps.push(capability('prior_assistant_message', 'referent_only', 'prior assistant can resolve references only'));
       return caps;
     }

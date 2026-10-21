@@ -1224,7 +1224,8 @@ import { DeepgramStreamingSTT } from "./audio/DeepgramStreamingSTT"
 import { isIntelligenceFlagEnabled } from "./intelligence/intelligenceFlags"
 import { buildJudgePrompt, buildCandidateJudgePrompt } from "./intelligence/autoAnswer/AutoAnswerJudge"
 import { SimpleAutoAnswerEngine } from "./intelligence/autoAnswer/SimpleAutoAnswer"
-import { resolveAutoAnswerThresholds } from "./context-intelligence/policies/mode-policy-registry"
+import { jevGate } from "./intelligence/autoAnswer/JevGate"
+import { resolveAutoAnswerThresholds } from "./context-intelligence/policies/answer-policy"
 import type { SpeechEdge } from "./audio/speechEdge"
 import { SonioxStreamingSTT } from "./audio/SonioxStreamingSTT"
 import { ElevenLabsStreamingSTT } from "./audio/ElevenLabsStreamingSTT"
@@ -1361,7 +1362,6 @@ export class AppState {
   private intelligenceManager: IntelligenceManager
   private themeManager: ThemeManager
   private ragManager: RAGManager | null = null
-  private modeReferenceRetryPromise: Promise<void> | null = null
   private stabilityHeartbeatTimer: NodeJS.Timeout | null = null
   // Diagnostic-only, independently paced native-memory sampler. Normal product
   // heartbeats remain at 30 seconds; this exists only for a short-lived OOM run.
@@ -1884,13 +1884,14 @@ export class AppState {
           await this.captureScreenAndProcess();
 
         } else if (actionId === 'general:capture-dom') {
-          // One hotkey, the right capture: if the companion browser extension is
-          // connected, ask it to grab the active tab's page context (delivered to
-          // the overlay via /dom). If it isn't reachable — not in a browser, SW
-          // asleep, Phone Mirror off — fall back to a screenshot automatically so
-          // the gesture always does something. See natively-browser/README.md.
-          let captured = false;
-          let domFailureReason = '';
+          // The companion browser extension that used to supply page context for
+          // this hotkey has been removed, so there is no capture path left to
+          // attempt — this always takes a screenshot instead. Kept as a distinct
+          // branch (rather than folded into general:take-screenshot) so the
+          // one-motion ⌘Y→Enter wait + fallback notice plumbing below keeps
+          // working unchanged.
+          const captured = false;
+          const domFailureReason = 'no-extension';
           // Announce the in-flight capture so a fast follow-up ⌘Enter (the
           // one-motion ⌘Y→Enter flow) waits for delivery instead of racing it.
           this.sendToWindow(
@@ -1898,39 +1899,10 @@ export class AppState {
             PAGE_CAPTURE_STARTED_CHANNEL,
             { at: Date.now() },
           );
-          try {
-            const svc = PhoneMirrorService.getInstance();
-            // MV3 race fix: the extension's service worker may have been idle-killed
-            // and is only just reconnecting (its wake-on-interaction handlers fire as
-            // the user touches the browser right before capturing). Poll briefly for
-            // an extension to connect before deciding — otherwise a just-woken SW
-            // would fall straight through to a screenshot. waitForExtension resolves
-            // immediately when one is already connected.
-            const extReady = svc.isRunning() && (await svc.waitForExtension());
-            if (extReady) {
-              const result = await svc.requestDomCapture();
-              captured = result.ok;
-              if (captured) {
-                // The extension only acks `done` after /dom returns 200, so by here
-                // the overlay has already received the page context (it surfaces a
-                // "Page context" pill and uses it on the next answer).
-                console.log('[Main] DOM capture delivered to overlay');
-              } else {
-                domFailureReason = String(result.reason || 'unknown');
-                console.log('[Main] DOM capture unavailable (', result.reason, ') — falling back to screenshot');
-              }
-            } else {
-              domFailureReason = 'browser extension not connected';
-            }
-          } catch (e: any) {
-            domFailureReason = String(e?.message || e);
-            console.warn('[Main] DOM capture error — falling back to screenshot:', e?.message || e);
-          }
           if (!captured) {
             // Tell the overlay WHY the page capture became a screenshot. The
             // fallback is by design, but doing it silently made the hotkey look
-            // broken — the user only saw "Screenshot attached" with no hint that
-            // the extension wasn't connected / this site wasn't granted
+            // broken — the user only saw "Screenshot attached" with no hint why
             // (2026-08-18 report). The notice renders as a warn-tone status pill.
             const fallbackNotice = describePageCaptureFallback(domFailureReason);
             // Target the OVERLAY window explicitly: the only listener lives in
@@ -2421,19 +2393,6 @@ export class AppState {
   // Public so the reference-file upload IPC handler can kick a retry for a
   // file that landed in 'failed'/'lexical_only' during the embedder warm-up
   // window (the boot-time scheduler only sees files that existed at start).
-  public scheduleModeReferenceIndexRetry(): void {
-    if (this.modeReferenceRetryPromise) return;
-    const pipeline = this.ragManager?.getEmbeddingPipeline();
-    if (!pipeline) return;
-
-    this.modeReferenceRetryPromise = pipeline.waitForReady(15000).then(async () => {
-      const { ModesManager } = require('./services/ModesManager');
-      const modesManager = ModesManager.getInstance();
-      await modesManager.retryAllLexicalOnlyFiles().catch(() => { /* logged inside */ });
-    }).catch(() => { /* provider unavailable — lexical fallback remains valid */ })
-      .finally(() => { this.modeReferenceRetryPromise = null; });
-  }
-
   private async bootstrapOllamaEmbeddings() {
     this._ollamaBootstrapPromise = (async () => {
       try {
@@ -2503,7 +2462,6 @@ export class AppState {
              // One shared builder — this site used to omit geminiKeys (killing key
              // rotation) and would have omitted the Natively key the same way.
              this.ragManager.initializeEmbeddings(buildEmbeddingConfig());
-             this.scheduleModeReferenceIndexRetry();
           }
         }
       } catch (err) {
@@ -2529,21 +2487,14 @@ export class AppState {
         });
         this.ragManager.setLLMHelper(this.processingHelper.getLLMHelper());
 
-        // Modes reference files must use the same initialized EmbeddingPipeline as
-        // the main RAG stack. A private, never-initialized pipeline marks every
-        // upload as lexical_only even after Gemini/Ollama embeddings are ready.
-        const { ModesManager } = require('./services/ModesManager');
-        const modeEmbeddingPipeline = this.ragManager.getEmbeddingPipeline();
-        ModesManager.getInstance().setSharedEmbeddingPipeline(modeEmbeddingPipeline);
-        this.scheduleModeReferenceIndexRetry();
-
         // Free-tier "Interview Knowledge" feature (docs/specs/oss-knowledge-rag-spec.md)
-        // reuses the SAME already-initialized pipeline for the same reason as
-        // ModesManager above — a fresh, never-initialized EmbeddingPipeline would
-        // silently degrade every knowledge-doc query to lexical-only forever.
+        // must use the SAME already-initialized pipeline as the main RAG stack — a
+        // fresh, never-initialized EmbeddingPipeline would silently degrade every
+        // knowledge-doc query to lexical-only forever.
         {
+            const sharedEmbeddingPipeline = this.ragManager.getEmbeddingPipeline();
             const { InterviewKnowledgeRetriever } = require('./services/interviewKnowledge/InterviewKnowledgeRetriever');
-            InterviewKnowledgeRetriever.getInstance().setSharedEmbeddingPipeline(modeEmbeddingPipeline);
+            InterviewKnowledgeRetriever.getInstance().setSharedEmbeddingPipeline(sharedEmbeddingPipeline);
         }
 
         // Context Intelligence V3: hand the engine LAZY access to the meeting
@@ -2614,36 +2565,6 @@ export class AppState {
             resolveCompanySearchProvider,
           } = require('./services/resolveCompanySearchProvider');
           this.knowledgeOrchestrator.setSearchProviderResolver(resolveCompanySearchProvider);
-        }
-
-        // Is company research appropriate in the active mode? (Routing audit,
-        // 2026-09-04.) The orchestrator's dossier gate was mode-blind, so a
-        // Team Meet or Lecture turn containing a bare token like "reviews" or
-        // "funding" could put a query on the wire to an external search
-        // provider whenever a JD was still loaded from an earlier session.
-        //
-        // In exactly those modes the result is discarded: the intercept gate in
-        // LLMHelper runs AFTER processQuestion returns, so the research had
-        // already happened and its output was thrown away. The call could never
-        // change the answer, only leak the query and spend the budget.
-        //
-        // Reuses the SAME predicate as that gate, so the two cannot drift: the
-        // modes that discard the result are exactly the modes that no longer
-        // request it. Resolved per call because the user switches modes
-        // mid-session. Optional-capability guard matches the sibling wiring
-        // above, so an older premium build without the setter is unaffected.
-        if (typeof this.knowledgeOrchestrator.setCompanyResearchAllowedFn === 'function') {
-          this.knowledgeOrchestrator.setCompanyResearchAllowedFn(() => {
-            try {
-              // Local require, matching every other ModesManager use in this
-              // file: the module is not statically imported here.
-              const { ModesManager } = require('./services/ModesManager');
-              return ModesManager.getInstance().isPremiumKnowledgeInterceptAllowed();
-            } catch {
-              // Never let a mode-lookup failure disable a paid capability.
-              return true;
-            }
-          });
         }
 
         // Embedding function — lazily delegate to the cascaded EmbeddingPipeline
@@ -3281,12 +3202,66 @@ export class AppState {
     } catch { return false; }
   }
 
+  /**
+   * THE ONE skill match for the live Auto-Answer path — both `prefetchAnswer`
+   * and `dispatch` below call this SAME function (2026-10-21, user: "we need
+   * to use matchSkillByAnswerType for all skill matching"). Previously there
+   * were TWO independent matchers that could disagree: this keyword-only
+   * one (fixed earlier the same day to run before prefetch) and a SEPARATE
+   * Jev/answerType-based one living only inside IntelligenceEngine.ts's
+   * dispatch-time flow. Live trace that exposed it: prefetch's keyword match
+   * found nothing for a turn (no quoted phrase literally present), so
+   * prefetch ran skill-less — while IntelligenceEngine's answerType
+   * classifier correctly matched the skill moments later, too late to reach
+   * the already-adopted prefetched stream. Collapsing to one matcher, used
+   * identically at both call sites, makes that disagreement structurally
+   * impossible rather than hoping both happen to agree.
+   *
+   * Priority: Jev's answerType classification first (richer signal, same
+   * live answerType bank IntelligenceEngine.ts uses) — keyword matching
+   * (matchSkillForMessage) only as the fallback when Jev is unconfigured,
+   * errors, or isn't confident (jevClassifyAnswerType returns null).
+   */
+  private async matchAutoAnswerSkill(questionText: string | undefined): Promise<{ id: string; name: string; promptBlock: string } | undefined> {
+    try {
+      const { matchSkillForMessage, matchSkillByAnswerType } = require('./services/skills/skillMatcher') as typeof import('./services/skills/skillMatcher');
+      const { SkillsManager } = require('./services/SkillsManager') as typeof import('./services/SkillsManager');
+      const enabledSkills = SkillsManager.getInstance().listSkills().filter((s: any) => s.enabled !== false);
+      if (!questionText) return undefined;
+
+      let answerType: string | null = null;
+      try {
+        const { CredentialsManager } = require('./services/CredentialsManager');
+        const apiKey = CredentialsManager.getInstance().getJevApiKey();
+        if (apiKey) {
+          const { jevClassifyAnswerType } = require('./intelligence/autoAnswer/JevGate') as typeof import('./intelligence/autoAnswer/JevGate');
+          const recentTurns = this.intelligenceManager.getLiveTranscriptBrain().getHotWindow(180) as any;
+          const criteria = SkillsManager.getInstance().buildAnswerTypeBank();
+          const jevResult = await jevClassifyAnswerType({ apiKey, question: questionText, recentTurns, criteria });
+          answerType = jevResult.answerType;
+        }
+      } catch (jevErr: any) {
+        console.warn('[Main] jevClassifyAnswerType failed for skill matching, falling back to keyword match:', jevErr?.message || jevErr);
+      }
+
+      const autoMatch = (answerType ? matchSkillByAnswerType(answerType, enabledSkills, questionText) : null)
+        ?? matchSkillForMessage(questionText, enabledSkills);
+      if (!autoMatch) return undefined;
+      const autoSkill = SkillsManager.getInstance().getSkill(autoMatch.skillId);
+      if (!autoSkill) return undefined;
+      console.log(`[Main] Auto-Answer skill matched: ${autoSkill.id} (${answerType ? `answerType=${answerType}` : `matched "${autoMatch.matchedPhrase}"`})`);
+      return { id: autoSkill.id, name: autoSkill.name, promptBlock: SkillsManager.getInstance().buildPromptBlock(autoSkill) };
+    } catch (skillErr: any) {
+      console.warn('[Main] Automatic skill matching failed, proceeding without:', skillErr?.message || skillErr);
+      return undefined;
+    }
+  }
+
   private readonly simpleAutoAnswer = new SimpleAutoAnswerEngine({
     isEnabled: () => this._autoAnswerEnabled,
     isMeetingActive: () => this.isMeetingActive,
     meetingGeneration: () => this._meetingGeneration,
     engineAccepting: () => this.intelligenceManager.canAutoAnswer(),
-    answerStreamActive: () => this.intelligenceManager.isAnswerStreaming(),
     // 180 s — the SAME window the answer itself is written from
     // (IntelligenceEngine's getContext(180)). At 60 s the judge could not see
     // the problem statement when ruling on a follow-up two minutes later,
@@ -3322,38 +3297,39 @@ export class AppState {
       // decision, just rides along as extra instructions for whichever kind
       // gets chosen. Synchronous + cheap (keyword matching, no LLM call),
       // so unlike screenContext this needs no bounded-wait tier.
-      let activeSkill: { id: string; name: string; promptBlock: string } | undefined;
-      try {
-        const { matchSkillForMessage } = require('./services/skills/skillMatcher') as typeof import('./services/skills/skillMatcher');
-        const { SkillsManager } = require('./services/SkillsManager') as typeof import('./services/SkillsManager');
-        const enabledSkills = SkillsManager.getInstance().listSkills().filter((s: any) => s.enabled !== false);
-        const autoMatch = question.text ? matchSkillForMessage(question.text, enabledSkills) : null;
-        if (autoMatch) {
-          const autoSkill = SkillsManager.getInstance().getSkill(autoMatch.skillId);
-          if (autoSkill) {
-            activeSkill = {
-              id: autoSkill.id,
-              name: autoSkill.name,
-              promptBlock: SkillsManager.getInstance().buildPromptBlock(autoSkill),
-            };
-            console.log(`[Main] Auto-Answer skill auto-triggered: ${autoSkill.id} (matched "${autoMatch.matchedPhrase}")`);
-          }
-        }
-      } catch (skillErr: any) {
-        console.warn('[Main] Automatic skill matching failed, proceeding without:', skillErr?.message || skillErr);
-      }
+      //
+      // When `reuseSpeculative` is true, this match is ALSO redundant with
+      // the one `prefetchAnswer` below already ran before generation started
+      // — recomputed here anyway (cheap, and the question text can differ
+      // slightly by commit time) but it no longer matters whether it's "too
+      // late": the reused stream was already given its skill at prefetch
+      // time, so there's nothing left for a late match to fail to reach.
+      const activeSkill = await this.matchAutoAnswerSkill(question.text);
       return this.intelligenceManager.runAutoAnswer(question, { reuseSpeculative, screenContext, activeSkill }).catch((error) => {
         console.warn('[Main] Automatic interviewer answer failed:', error);
       });
     },
-    cancelAutomaticAnswer: (reason) => this.intelligenceManager.cancelAutomaticAnswer(reason),
     // Speculative prefetch (2026-08-25): key the engine's own interim
     // speculation to this candidate, and let the engine start the answer while
     // the judge is still deciding.
     noteCandidate: (id, gen) => this.intelligenceManager.noteAutoAnswerCandidate(id, gen),
     speculativeSnapshot: () => this.intelligenceManager.getSpeculativeSnapshot(),
-    prefetchAnswer: (id, text) => {
-      this.intelligenceManager.prefetchAutoAnswer(id, text);
+    // Async now (2026-10-21, user: "since jev have short latency let this
+    // first [run], then let the judge/generation be called" — i.e. the skill
+    // match must FINISH before prefetch's generation starts, not race it).
+    // SimpleAutoAnswer's own `maybePrefetch` calls this fire-and-forget
+    // (`this.host.prefetchAnswer(id, candidate)`, never awaited) — a `void`-
+    // typed hook is satisfied by a function returning `Promise<void>`, so
+    // this doesn't block the caller; it just means generation itself now
+    // waits on the ~250-350ms Jev classification before starting, instead of
+    // starting blind and hoping a skill shows up later.
+    prefetchAnswer: async (id, text) => {
+      // The fix (2026-10-21): match the skill BEFORE generation starts, not
+      // only inside `dispatch` after a prefetched stream has already been
+      // adopted — see matchAutoAnswerSkill's own doc for the live trace that
+      // found this gap.
+      const activeSkill = await this.matchAutoAnswerSkill(text);
+      this.intelligenceManager.prefetchAutoAnswer(id, text, activeSkill);
       // Live screen context (docs/specs/live-screen-context-spec.md): same
       // "a candidate is stabilizing, worth spending on" signal the answer
       // prefetch already uses — keeps the description current through the
@@ -3372,11 +3348,31 @@ export class AppState {
         return await llm.generateJudgeVerdict(prompt);
       },
     }),
-    modeName: () => {
-      try {
-        const { ModesManager } = require('./services/ModesManager');
-        return ModesManager.getInstance().getActiveMode()?.name ?? null;
-      } catch { return null; }
+    // Fast pre-judge gate (JevGate.ts, TypeSafe's Jev API) — AUGMENTS the
+    // judge above, never replaces it (see SimpleAutoAnswerHost's own doc on
+    // this field). Absent entirely whenever no key is configured, so
+    // getJevGatePromise() returns null and onStoppage stays fully
+    // synchronous — this import alone changes nothing until a key exists.
+    jevGate: async (req) => {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const apiKey = CredentialsManager.getInstance().getJevApiKey();
+      if (!apiKey) return { turnState: null, continuation: null, latencyMs: 0 };
+      // Attach the CURRENT screen text to every speech-triggered gate call,
+      // not just the screen-only trigger (2026-10-21, user: "the candidate,
+      // this speaker, this screen... all three sent in one call, that is
+      // appropriately timed, but any of it can trigger" — explicitly NOT a
+      // merge of the three trigger timers (too large/risky a change to the
+      // tuned stability-gate engine for tonight); this is the safer version:
+      // keep the three independent triggers exactly as they are, but make
+      // sure whichever one fires still judges with a FRESH snapshot of all
+      // three inputs, not just its own slice). Bounded by the same staleness
+      // ceiling as resolveLiveScreenContextForAnswer so a screen capture from
+      // minutes ago is never passed off as "what's on screen right now."
+      const screen = this.liveScreenContext;
+      const screenFresh = screen?.status === 'available'
+        && Date.now() - screen.capturedAt < AppState.LIVE_SCREEN_CONTEXT_STALE_CEILING_MS;
+      const screenText = screenFresh ? (screen!.extractedText || screen!.visibleSummary || null) : null;
+      return await jevGate({ apiKey, candidateText: req.candidateText, recentTurns: req.recentTurns, lastAnsweredText: req.lastAnsweredText, screenText });
     },
     telemetry: (event) => {
       try {
@@ -3386,21 +3382,14 @@ export class AppState {
       } catch { /* telemetry must never break the pipeline */ }
     },
     log: (line) => { if (this._verboseLogging) console.log(line); },
-    // review#10 parity (2026-08-25): boot on the registry's no-mode default
-    // (the stricter MEETING bar), not the compiled-in interview constants.
-  }, undefined, resolveAutoAnswerThresholds(null));
+    // review#10 parity (2026-08-25): boot on the turn policy's meeting bar,
+    // not the compiled-in interview constants.
+  }, undefined, resolveAutoAnswerThresholds());
   private autoAnswerEmbedder: { embed(text: string): Promise<number[]> } | null = null;
 
   /** A manual What-to-Answer started (hotkey / button / accepted offer): the offer card is committed. */
   public onManualWhatToAnswer(): void {
     this.simpleAutoAnswer.onManualAnswerStarted();
-  }
-
-  /** Per-mode ternary thresholds (V3 Amendment 4), resolved from the mode policy registry. */
-  public applyAutoAnswerThresholds(modeTemplateType: string | null | undefined): void {
-    try {
-      this.simpleAutoAnswer.setThresholds(resolveAutoAnswerThresholds(modeTemplateType));
-    } catch { /* keep the current thresholds */ }
   }
 
   private cancelAutoAnswer(): void {
@@ -3685,23 +3674,9 @@ export class AppState {
       this.sendThrottledTranscript(payload);
 
       // Feed final recruiter (system audio) transcripts to the premium
-      // negotiation tracker. Issue #272: gate by active mode template so the
-      // tracker never accumulates negotiation state in modes where salary is
-      // out of scope (technical-interview, team-meet, lecture). Output gating
-      // in LLMHelper is the primary defense; gating at the source stops state
-      // from carrying over to any future read site. Fails open if ModesManager
-      // is unavailable.
+      // negotiation tracker.
       if (segment.isFinal && speaker === 'interviewer') {
-        let trackerFeedAllowed = true;
-        try {
-          const { ModesManager } = require('./services/ModesManager');
-          trackerFeedAllowed = ModesManager.getInstance().isPremiumKnowledgeInterceptAllowed();
-        } catch (_err) {
-          // fail open — preserve existing behaviour for modes that need the tracker
-        }
-        if (trackerFeedAllowed) {
-          this.knowledgeOrchestrator?.feedInterviewerUtterance?.(segment.text);
-        }
+        this.knowledgeOrchestrator?.feedInterviewerUtterance?.(segment.text);
       }
     });
 
@@ -6307,28 +6282,13 @@ export class AppState {
       this.intelligenceManager.setMeetingMetadata(metadata);
     }
 
-    // Phase 3 — bind dynamic action engine to this meeting + active mode.
-    // Action store is per-(sessionId, modeId), so a fresh sessionId here gives
-    // us per-meeting isolation. Re-binding on mode switch is handled in the
-    // modes:set-active IPC handler.
+    // Phase 3 — bind dynamic action engine to this meeting. The action store is
+    // per-sessionId, so a fresh sessionId here gives us per-meeting isolation.
     let _meetingTelemetrySessionId: string | undefined;
     try {
-      const { ModesManager } = require('./services/ModesManager');
-      const activeMode = ModesManager.getInstance().getActiveMode();
-      if (activeMode) {
-        const sessionId = `session_${crypto.randomUUID()}`;
-        _meetingTelemetrySessionId = sessionId;
-        this.intelligenceManager.setDynamicActionContext({
-          sessionId,
-          modeId: activeMode.id,
-          modeTemplateType: activeMode.templateType,
-        });
-        this.applyAutoAnswerThresholds(activeMode.templateType);
-      } else {
-        // No active mode: the registry's no-mode default (meeting bar), not
-        // whatever the previous mode left behind (review#10).
-        this.applyAutoAnswerThresholds(null);
-      }
+      const sessionId = `session_${crypto.randomUUID()}`;
+      _meetingTelemetrySessionId = sessionId;
+      this.intelligenceManager.setDynamicActionContext({ sessionId });
     } catch (err) {
       // Auxiliary feature — never block meeting start.
       console.warn('[Main] failed to bind dynamic action context at meeting start:', (err as Error)?.message);
@@ -6337,13 +6297,10 @@ export class AppState {
     // Phase 6 — meeting_start telemetry (no transcript / no PII).
     try {
       const { telemetryService } = require('./services/telemetry/TelemetryService');
-      const { ModesManager } = require('./services/ModesManager');
-      const am = ModesManager.getInstance().getActiveMode();
       telemetryService.track({
         name: 'meeting_start',
         sessionId: _meetingTelemetrySessionId,
-        modeId: am?.id,
-        properties: { modeTemplateType: am?.templateType, hasMetadata: Boolean(metadata) },
+        properties: { hasMetadata: Boolean(metadata) },
       });
     } catch { /* non-fatal */ }
 
@@ -6545,12 +6502,9 @@ export class AppState {
     // in stop logic still records the stop event.
     try {
       const { telemetryService } = require('./services/telemetry/TelemetryService');
-      const { ModesManager } = require('./services/ModesManager');
-      const am = ModesManager.getInstance().getActiveMode();
       telemetryService.track({
         name: 'meeting_stop',
-        modeId: am?.id,
-        properties: { modeTemplateType: am?.templateType },
+        properties: {},
       });
     } catch { /* non-fatal */ }
 
@@ -6902,18 +6856,16 @@ export class AppState {
       this.sendToWindow(helper.getLauncherWindow(), 'intelligence-dynamic-action', { action });
       this.sendToWindow(helper.getOverlayWindow(), 'intelligence-dynamic-action', { action });
       // Phase 6 — telemetry: log detection (sanitized: NO transcript text, NO
-      // evidence body — only ids, type, mode, confidence). The TelemetryService
+      // evidence body — only ids, type, confidence). The TelemetryService
       // sanitizer also strips transcript-shaped fields defensively.
       try {
         const { telemetryService } = require('./services/telemetry/TelemetryService');
         telemetryService.track({
           name: 'dynamic_action_detected',
           sessionId: action?.sessionId,
-          modeId: action?.modeId,
           properties: {
             actionId: action?.id,
             actionType: action?.type,
-            modeTemplateType: action?.modeTemplateType,
             confidence: action?.confidence,
             priority: action?.priority,
           },
@@ -7528,17 +7480,21 @@ export class AppState {
   private liveScreenContextRefreshPromise: Promise<void> | null = null;
   private liveScreenContextIntervalTimer: ReturnType<typeof setInterval> | null = null;
   // Tightened from 15s (2026-09-28, "even if unchanged that's fine, but a
-  // real change must be picked up") — this is how often the real describe
-  // call re-runs and gets a chance to notice a change via its own output,
-  // now that there's no separate cheap pre-check deciding when to bother.
-  // NOT pushed all the way down to a few seconds: every capture (this one
-  // included) briefly hides the Natively overlay (opacity 0, ~40ms wait +
-  // capture time on Windows) so it isn't captured — doing that on a very
-  // tight clock, indefinitely, for the whole session is a visible blink for
-  // the user, not just an AI-side concern (explicit 2026-09-28 direction:
-  // hiding FOR the capture is fine, constant hide/show for the user is not).
-  // 10s is a middle ground between that and picking up a real change promptly.
-  private static readonly LIVE_SCREEN_CONTEXT_FRESH_MS = 10_000;
+  // real change must be picked up"), then from 10s to 4s (2026-10-21, user:
+  // "it takes a long time for the ai to be triggered by this visual") — this
+  // is how often the real describe call re-runs and gets a chance to notice
+  // a change via its own output, now that there's no separate cheap
+  // pre-check deciding when to bother. Still bounded, not pushed to a true
+  // sub-second poll: every capture (this one included) briefly hides the
+  // Natively overlay (opacity 0, ~40ms wait + capture time on Windows) so it
+  // isn't captured — doing that on a truly tight clock, indefinitely, for
+  // the whole session is a visible blink for the user, not just an AI-side
+  // concern (explicit 2026-09-28 direction: hiding FOR the capture is fine,
+  // constant hide/show for the user is not). 4s stays comfortably above the
+  // typical per-call vision latency (~2-3.6s, gemini_flash_lite) so a slow
+  // capture still finishes before the next tick fires — refreshLiveScreenContext()
+  // joins an in-flight run rather than starting a second one, so this can't stack.
+  private static readonly LIVE_SCREEN_CONTEXT_FRESH_MS = 4_000;
   private static readonly LIVE_SCREEN_CONTEXT_STALE_CEILING_MS = 45_000;
   private static readonly LIVE_SCREEN_CONTEXT_INFLIGHT_WAIT_MS = 700;
   // ── Change detection (2026-09-28, user request: "let AI decide whether
@@ -7674,7 +7630,38 @@ export class AppState {
     // See STRUCTURED_EXTRACTION_SYSTEM_PROMPT (visionPrompts.ts) for exactly
     // what it's instructed to mean by this.
     console.log(`[LiveScreenContext] screen-trigger: hasUnansweredQuestion=${result.hasUnansweredQuestion} text="${text.slice(0, 150).replace(/\n/g, ' ')}${text.length > 150 ? '…' : ''}"`);
-    if (!result.hasUnansweredQuestion) return;
+
+    // Jev judges the screen text the same way it judges spoken candidates
+    // (2026-10-21, user: "it should know when to trigger... the candidate
+    // audio, speaker audio, I think all of it would be sent to Jev" —
+    // previously this path trusted ONLY the vision model's own single-pass
+    // hasUnansweredQuestion flag, with no second opinion at all, unlike every
+    // other trigger surface in this app. Re-fetched FRESH on every call (not
+    // cached) so a growing/changing transcript always judges against the
+    // CURRENT conversation, not a stale snapshot from an earlier tick (user:
+    // "as it keeps growing... the entire prompt should be resent"). Jev is
+    // additive here, never the sole gate: when unavailable or inconclusive,
+    // this falls back to the vision model's own flag exactly as before —
+    // this screen-only surface must never go fully silent just because Jev
+    // is unreachable.
+    let jevSaysAnswerable: boolean | null = null;
+    try {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      const apiKey = CredentialsManager.getInstance().getJevApiKey();
+      if (apiKey) {
+        const { jevGate } = require('./intelligence/autoAnswer/JevGate') as typeof import('./intelligence/autoAnswer/JevGate');
+        const recentTurns = this.intelligenceManager.getLiveTranscriptBrain().getHotWindow(180) as any;
+        const jev = await jevGate({ apiKey, candidateText: text, recentTurns });
+        if (jev.turnState !== null) {
+          jevSaysAnswerable = jev.turnState === 'complete_question';
+          console.log(`[LiveScreenContext] screen-trigger: jev turnState=${jev.turnState} (${jev.latencyMs}ms)`);
+        }
+      }
+    } catch (jevErr: any) {
+      console.warn('[LiveScreenContext] jevGate failed for screen trigger, falling back to the vision model\'s own flag:', jevErr?.message || jevErr);
+    }
+    const shouldTrigger = jevSaysAnswerable !== null ? jevSaysAnswerable : result.hasUnansweredQuestion;
+    if (!shouldTrigger) return;
 
     // Merge the recent scroll-window captures into one combined text, oldest
     // first (reading order) — this is what actually reaches the answer
@@ -7704,19 +7691,11 @@ export class AppState {
     try {
       this.sendToWindow(this.getMainWindow(), 'intelligence-auto-answer-started', {});
     } catch { /* UI hint only */ }
-    let activeSkill: { id: string; name: string; promptBlock: string } | undefined;
-    try {
-      const { matchSkillForMessage } = require('./services/skills/skillMatcher') as typeof import('./services/skills/skillMatcher');
-      const { SkillsManager } = require('./services/SkillsManager') as typeof import('./services/SkillsManager');
-      const enabledSkills = SkillsManager.getInstance().listSkills().filter((s: any) => s.enabled !== false);
-      const autoMatch = matchSkillForMessage(text, enabledSkills);
-      if (autoMatch) {
-        const autoSkill = SkillsManager.getInstance().getSkill(autoMatch.skillId);
-        if (autoSkill) {
-          activeSkill = { id: autoSkill.id, name: autoSkill.name, promptBlock: SkillsManager.getInstance().buildPromptBlock(autoSkill) };
-        }
-      }
-    } catch { /* non-fatal, answer without a skill */ }
+    // Jev-first, keyword-fallback — same matchAutoAnswerSkill() the speech
+    // dispatch/prefetch paths use (2026-10-21: this used to be its own
+    // separate keyword-only inline block, the one other place in the app
+    // that never got a chance at Jev classification).
+    const activeSkill = await this.matchAutoAnswerSkill(text);
     console.log(`[LiveScreenContext] auto-answer triggered from screen change alone (no speech): "${text.slice(0, 80)}${text.length > 80 ? '…' : ''}"`);
     await this.intelligenceManager.runAutoAnswer(question, { reuseSpeculative: false, screenContext: result, activeSkill }).catch((error) => {
       console.warn('[LiveScreenContext] screen-triggered auto-answer failed:', error);
@@ -9006,14 +8985,6 @@ async function initializeApp() {
 
   // Explicitly load credentials into helpers
   appState.processingHelper.loadStoredCredentials();
-
-  // Seed the un-deletable General mode once at startup. Idempotent.
-  try {
-    const { ModesManager } = require('./services/ModesManager');
-    ModesManager.getInstance().ensureSeeded();
-  } catch (err) {
-    console.warn('[Init] ModesManager.ensureSeeded threw (non-fatal):', err);
-  }
 
   // Initialize IPC handlers before window creation
   initializeIpcHandlers(appState)

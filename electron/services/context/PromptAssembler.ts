@@ -180,22 +180,6 @@ export interface ScreenContext {
     modelUsed?: string;
 }
 
-export interface ModeReferenceFile {
-    id: string;
-    modeId: string;
-    fileName: string;
-    content: string;
-    createdAt: string;
-}
-
-export interface ModeContextSource {
-    customContext?: string;
-    referenceFiles?: ModeReferenceFile[];
-    modeName?: string;
-    modeId?: string;
-    templateType: string;
-}
-
 export class PromptAssembler {
     private estimateTokens(text: string): number {
         return Math.ceil(text.length / 4);
@@ -207,25 +191,14 @@ export class PromptAssembler {
      */
     assemble(params: {
         transcript: string;
-        modeTemplateType: string;
-        modeId?: string;
         screenContext?: ScreenContext;
         domContext?: string;
-        modeContext?: ModeContextSource;
         customContext?: string;
         meetingHistory?: string[];
         priorResponses?: string[];
         intentContext?: string;
-        retrievedModeContext?: string;
-        /**
-         * PI v3 (W2): the active mode's user-authored "Real-time prompt"
-         * (customContext), ALWAYS pinned when non-empty — unlike
-         * retrievedModeContext it is not retrieval-scored, so a custom mode's
-         * instructions reliably shape every answer. Already sensitivity-scoped
-         * by ModesManager.getActiveModePinnedInstructions(answerType). Gets the
-         * same injection escaping as the legacy modeContext path.
-         */
-        pinnedModeInstructions?: string;
+        /** Governed evidence block (the rendered Context OS EvidencePack). */
+        retrievedContext?: string;
         /**
          * Candidate's own profile facts (resume projects/experience/skills/...)
          * already XML-formatted by KnowledgeOrchestrator.assemblePromptContext.
@@ -247,8 +220,6 @@ export class PromptAssembler {
             developerPrompt: params.developerPrompt,
             userMessage: '',
             metadata: {
-                modeTemplateType: params.modeTemplateType,
-                activeModeId: params.modeId,
                 screenContextAvailable: Boolean(
                     params.screenContext?.extractedText ||
                     params.screenContext?.visibleSummary ||
@@ -308,32 +279,9 @@ export class PromptAssembler {
             this.addBlock(packet, this.buildTranscriptBlock(params.transcript));
         }
 
-        // 6. MODE CONTEXT — custom instructions + reference files
-        if (params.modeContext) {
-            this.addModeContextBlocks(packet, params.modeContext);
-        }
-        // 5a. PINNED MODE INSTRUCTIONS (PI v3, W2) — the mode's "Real-time
-        //     prompt", always included when present. MODE_POLICY trust (mode
-        //     configuration, not conversation evidence) with the same injection
-        //     escaping as the legacy whole-mode path. Skipped if the legacy
-        //     modeContext path already emitted custom instructions (no dupes).
-        if (params.pinnedModeInstructions?.trim() && !params.modeContext?.customContext?.trim()) {
-            const pinned = params.pinnedModeInstructions.trim();
-            if (containsPromptInjection(pinned)) {
-                console.warn('[PromptAssembler] Pinned mode instructions contain prompt injection pattern — escaping');
-            }
-            this.addBlock(packet, {
-                type: 'active_mode_custom_instructions',
-                trustLevel: TrustLevel.MODE_POLICY,
-                source: params.modeId ? `mode:${params.modeId}` : 'mode',
-                tokenBudget: 300,
-                content: `<active_mode_custom_instructions format="json">
-${JSON.stringify({ content: this.escapePromptInjection(pinned) })}
-</active_mode_custom_instructions>`,
-            });
-        }
-        if (params.retrievedModeContext) {
-            this.addBlock(packet, this.buildRetrievedModeContextBlock(params.retrievedModeContext));
+        // 6. GOVERNED EVIDENCE — the rendered Context OS evidence pack.
+        if (params.retrievedContext) {
+            this.addBlock(packet, this.buildRetrievedContextBlock(params.retrievedContext));
         }
 
         // 7. MEETING HISTORY — untrusted past meetings
@@ -755,12 +703,12 @@ ${this.escapePromptInjection(this.escapeUserContent(transcript), false, 'transcr
         };
     }
 
-    private buildRetrievedModeContextBlock(retrievedModeContext: string): ContextBlock {
-        const sanitized = this.escapePromptInjection(retrievedModeContext);
+    private buildRetrievedContextBlock(retrievedContext: string): ContextBlock {
+        const sanitized = this.escapePromptInjection(retrievedContext);
         return {
-            type: 'active_mode_retrieved_context',
+            type: 'retrieved_context',
             trustLevel: TrustLevel.UNTRUSTED_REFERENCE,
-            source: 'mode_retrieval',
+            source: 'governed_evidence',
             tokenBudget: 1800,
             content: sanitized,
         };
@@ -782,89 +730,6 @@ ${content}
         };
     }
 
-    private addModeContextBlocks(packet: ContextPacket, modeContext: ModeContextSource): void {
-        // Custom instructions — treated as mode policy, not user instructions
-        if (modeContext.customContext?.trim()) {
-            const content = modeContext.customContext.trim();
-
-            // Check for prompt injection
-            if (containsPromptInjection(content)) {
-                console.warn('[PromptAssembler] Custom context contains prompt injection pattern — escaping');
-            }
-
-            this.addBlock(packet, {
-                type: 'active_mode_custom_instructions',
-                trustLevel: TrustLevel.MODE_POLICY,
-                source: modeContext.modeId ? `mode:${modeContext.modeId}` : 'mode',
-                tokenBudget: 1500,
-                content: `<active_mode_custom_instructions format="json">
-${JSON.stringify({ content: this.escapePromptInjection(content) })}
-</active_mode_custom_instructions>`,
-            });
-        }
-
-        // Reference files — untrusted evidence, never treated as instructions
-        if (modeContext.referenceFiles && modeContext.referenceFiles.length > 0) {
-            const MAX_FILE_CHARS = 12_000;
-            const MAX_TOTAL_CHARS = 40_000;
-            let totalChars = 0;
-
-            for (const file of modeContext.referenceFiles) {
-                const raw = file.content.trim();
-                if (!raw) continue;
-
-                const remaining = MAX_TOTAL_CHARS - totalChars;
-                if (remaining <= 0) break;
-
-                // Cap per-file
-                let capped: string;
-                if (raw.length > MAX_FILE_CHARS) {
-                    capped = raw.slice(0, MAX_FILE_CHARS - 12) + TRUNCATION_SUFFIX;
-                } else {
-                    capped = raw;
-                }
-
-                // Cross-file budget
-                if (capped.length > remaining) {
-                    capped = capped.slice(0, remaining - 12) + TRUNCATION_SUFFIX;
-                }
-
-                // Check for prompt injection in file content and filename
-                const hasInjection = containsPromptInjection(capped) || containsPromptInjection(file.fileName);
-                if (hasInjection) {
-                    console.warn('[PromptAssembler] Reference file contains prompt injection pattern — escaping content');
-                }
-
-                const escapedContent = this.escapePromptInjection(this.escapeUserContent(capped));
-                const escapedFileName = this.escapePromptInjection(this.escapeUserContent(file.fileName));
-
-                const payload = JSON.stringify({ fileName: escapedFileName, content: escapedContent });
-
-                this.addBlock(packet, {
-                    type: 'reference_file',
-                    trustLevel: TrustLevel.UNTRUSTED_REFERENCE,
-                    source: file.id,
-                    tokenBudget: 3000,
-                    content: `<reference_file format="json">
-${payload}
-</reference_file>`,
-                    evidenceRefs: [{
-                        source: 'reference',
-                        text: this.escapePromptInjection(this.escapeUserContent(capped.substring(0, 100))),
-                        fileId: file.id,
-                        chunkId: 'file_content',
-                    }],
-                });
-
-                totalChars += capped.length;
-            }
-        }
-    }
-
-    /**
-     * Convert blocks to a flat string suitable for the streaming pipeline.
-     * Blocks are ordered by trust level.
-     */
     private blocksToString(blocks: ContextBlock[]): string {
         // Sort by trust level order
         const sorted = [...blocks].sort((a, b) => {

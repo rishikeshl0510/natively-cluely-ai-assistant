@@ -80,6 +80,20 @@ export interface MeetingModeSectionInput {
   compiledPrompt?: string;
 }
 
+/**
+ * The note sections every meeting summary is built from. These were the
+ * built-in General mode's template sections; with Modes removed there is no
+ * per-meeting override, so this flat list is the single source.
+ */
+export const DEFAULT_MEETING_NOTE_SECTIONS: ReadonlyArray<MeetingModeSectionInput> = Object.freeze([
+  { title: 'What changed', description: 'Concrete outcomes, updates, or shifts from the meeting — not generic discussion.' },
+  { title: 'Decisions', description: 'Confirmed decisions only. Do not include options that were merely discussed.' },
+  { title: 'Action items', description: 'Follow-ups with owner/deadline when present. Mark unknown owner/deadline as absent.' },
+  { title: 'Open questions', description: 'Questions that remain unresolved, deferred, or need follow-up.' },
+  { title: 'Risks / blockers', description: 'Blockers, dependencies, privacy concerns, timeline risks, or unresolved constraints.' },
+  { title: 'Notes', description: 'Useful supporting context that does not fit a stronger outcome section.' },
+]);
+
 export interface MeetingSummaryTelemetryMeta {
   chunkCount: number;
   v3Used: boolean;

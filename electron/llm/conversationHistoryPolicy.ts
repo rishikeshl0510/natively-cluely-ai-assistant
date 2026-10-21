@@ -33,7 +33,7 @@ export interface HistoryGrant {
  * this turn's prompt. Derives from the SAME isLayerAllowed gate every other
  * context layer already uses — not a second, independently-maintained rule.
  */
-export function resolveHistoryGrant(plan: Pick<AnswerPlan, 'answerType' | 'requiredContextLayers' | 'forbiddenContextLayers' | 'documentGroundedCustomModeActive'>): HistoryGrant {
+export function resolveHistoryGrant(plan: Pick<AnswerPlan, 'answerType' | 'requiredContextLayers' | 'forbiddenContextLayers'>): HistoryGrant {
   const included = isLayerAllowed(plan as AnswerPlan, 'prior_assistant_responses');
   return {
     included,

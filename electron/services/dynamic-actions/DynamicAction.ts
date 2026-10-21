@@ -12,8 +12,6 @@ export interface EvidenceRef {
 export interface DynamicAction {
     id: string;
     sessionId: string;
-    modeId: string;
-    modeTemplateType: string;
     type: string;  // e.g., 'pricing_objection', 'competitor_mention', 'coding_question'
     label: string;  // e.g., "Handle pricing objection"
     description?: string;

@@ -49,16 +49,6 @@ export interface StreamRouteOptions {
    */
   contextOsGeneration?: unknown;
   /**
-   * Grounding-campaign3 (2026-07-23): the t0-pinned mode id captured at request
-   * start. When set, LLMHelper's always-on document-grounded retrieval reads the
-   * SAME mode the request was planned against, even across awaits where the live
-   * `ModesManager` singleton might have flipped. Without this pin, a mid-
-   * request `modes:set-active` could leak a different mode's document content
-   * into an answer the contract declares is scoped to the first mode. Absent
-   * → legacy live singleton reads (see security audit 2026-07-23).
-   */
-  pinnedModeId?: string | null;
-  /**
    * True when the current screen is present as browser DOM or OCR text rather
    * than an attached image. WhatToAnswerLLM computes this from the request-
    * scoped screen inputs and threads only the boolean to the transport layer,
@@ -103,26 +93,3 @@ export function profileInterceptAllowedByRoute(route?: StreamRouteOptions): bool
   return !forbidden.includes('resume');
 }
 
-/**
- * The answer type the active-mode custom-context retriever should be scoped by.
- * Uses the real plan answer type when available so sensitive custom-context
- * chunks are gated correctly (only a negotiation answer may surface them);
- * defaults to the conservative 'general_meeting_answer' when no plan was passed
- * (matches the prior hardcoded value, so legacy callers are unchanged).
- */
-export function modeAnswerType(route?: StreamRouteOptions): AnswerType {
-  const answerType = route?.answerType;
-  if (answerType === 'definitional_answer'
-      || answerType === 'list_answer'
-      || answerType === 'exact_numeric_answer'
-      || answerType === 'document_structure_answer'
-      || answerType === 'document_absent_fact_refusal'
-      || answerType === 'document_followup_answer') {
-    // Execution paths that predate these document-specific subtypes still gate
-    // mode injection on lecture_answer as the mode-scoped document lane. Retrieval
-    // receives the precise subtype via routeOptions; mode scoping remains enabled
-    // by normalizing the active-mode injection answer type to lecture_answer.
-    return 'lecture_answer';
-  }
-  return answerType ?? 'general_meeting_answer';
-}

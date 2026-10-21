@@ -22,7 +22,6 @@ export interface PolishSummaryParams {
   actionItems: ActionItem[];
   risks: RiskItem[];
   sections: MeetingNoteSection[];
-  mode?: string | null;
 }
 
 export class SummaryPolisher {

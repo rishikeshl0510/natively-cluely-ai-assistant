@@ -13,9 +13,6 @@
 //   1. hasExplicitPlan       — a real AnswerPlan/route exists (else 'no_route')
 //   2. okfProfileHybridRetrieval flag on          (else 'flag_off')
 //   3. profileContextPolicy is 'required'|'allowed' (else 'policy_forbidden')
-//   4. NOT a document-grounded custom mode        (else 'doc_grounded')
-//      — profile cards are PROFILE context and are forbidden in doc-grounded
-//        modes exactly like every other profile layer, under ANY flag combo.
 //
 // It layers ON TOP of (never replaces) the deterministic fast path and the
 // context_nodes vector retrieval — both run first/independently. The output
@@ -33,7 +30,6 @@ export type ProfileRetrievalBlockedReason =
   | 'no_route'
   | 'flag_off'
   | 'policy_forbidden'
-  | 'doc_grounded'
   | 'no_pack'
   | 'no_match';
 
@@ -41,8 +37,6 @@ export interface ProfileRetrievalInput {
   question: string;
   /** From AnswerPlan.profileContextPolicy. Only 'required'|'allowed' may retrieve. */
   profileContextPolicy: 'required' | 'allowed' | 'forbidden';
-  /** AnswerPlan.documentGroundedCustomModeActive === true → always blocked. */
-  documentGroundedActive: boolean;
   /**
    * The single fail-closed switch: TRUE only when the caller genuinely produced
    * an AnswerPlan for this turn (the desktop manual chat path). The phone-chat
@@ -161,12 +155,6 @@ export function retrieveProfileEvidence(input: ProfileRetrievalInput): ProfileRe
     piTelemetry.emit('pi_okf_profile_retrieval_blocked', { blockedReason: 'policy_forbidden' });
     return EMPTY('policy_forbidden');
   }
-  // Gate 4 — document-grounded custom modes never receive profile cards.
-  if (input.documentGroundedActive) {
-    piTelemetry.emit('pi_okf_profile_retrieval_blocked', { blockedReason: 'doc_grounded' });
-    return EMPTY('doc_grounded');
-  }
-
   let packs;
   try {
     packs = ProfilePackBuilder.getInstance().getAllProfilePacks();

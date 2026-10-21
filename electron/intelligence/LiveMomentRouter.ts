@@ -24,7 +24,6 @@ import {
   type SpeakabilityTarget,
 } from '../llm';
 import type { ExtractedQuestion } from '../llm/transcriptQuestionExtractor';
-import type { ActiveModeInfo } from '../llm/modeProfiles';
 
 export type LiveMomentAction =
   | 'DIRECT_ANSWER'
@@ -49,7 +48,6 @@ export interface LiveMomentRouteInput {
   extractedQuestion?: ExtractedQuestion;
   intentResult?: IntentResult;
   hasCandidateProfile?: boolean;
-  activeMode?: ActiveModeInfo | null;
 }
 
 export interface LiveMomentDecision {
@@ -62,7 +60,6 @@ export interface LiveMomentDecision {
   explicitCodingContract: ExplicitCodingContract;
   isCodingContinuation: boolean;
   isRefinement: boolean;
-  activeMode: string;
   reason: string;
   contextLayersHint: ContextLayer[];
   intentSignal?: string;
@@ -82,10 +79,6 @@ const CODING_ANSWER_TYPES: ReadonlySet<AnswerType> = new Set([
 ]);
 
 const STRUCTURED_TARGETS: ReadonlySet<SpeakabilityTarget> = new Set(['STRUCTURED_FULL']);
-
-function modeLabel(activeMode?: ActiveModeInfo | null): string {
-  return activeMode?.templateType || activeMode?.id || 'none';
-}
 
 function actionForAnswerType(answerType: AnswerType, isRefinement: boolean): LiveMomentAction {
   if (CODING_ANSWER_TYPES.has(answerType)) return 'CODING_OR_SCREEN_PROBLEM';
@@ -117,7 +110,6 @@ export function routeLiveMoment(input: LiveMomentRouteInput): LiveMomentDecision
     extractedQuestion: input.extractedQuestion,
     intentResult: input.intentResult,
     hasCandidateProfile: input.hasCandidateProfile,
-    activeMode: input.activeMode || undefined,
   });
   const explicitCodingContract = detectExplicitCodingContract(question);
   const refinement = isRefinementFollowUp(question);
@@ -135,7 +127,6 @@ export function routeLiveMoment(input: LiveMomentRouteInput): LiveMomentDecision
     explicitCodingContract,
     isCodingContinuation: codingContinuation,
     isRefinement: refinement,
-    activeMode: modeLabel(input.activeMode),
     reason: input.intentResult ? `answer_type:${plan.answerType};intent:${input.intentResult.intent}` : `answer_type:${plan.answerType}`,
     contextLayersHint: contextLayersFor(plan),
     intentSignal: input.intentResult?.intent,

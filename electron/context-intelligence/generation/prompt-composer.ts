@@ -17,13 +17,13 @@
 // explicitly framed as untrusted data.
 
 import type { TurnDecision, EvidenceItem } from '../contracts/types';
-import type { ModePolicy } from '../policies/mode-policy-registry';
+import type { TurnPolicy } from '../policies/answer-policy';
 import { packContext, type PackBudget, type PackedContext } from './context-packer';
 import { scopeLabels } from '../policies/provider-scope-policy';
 
 export interface ComposeInput {
   decision: Readonly<TurnDecision>;
-  policy: ModePolicy;
+  policy: Readonly<TurnPolicy>;
   evidence: EvidenceItem[];
   /**
    * The SURFACE's persona and voice contract (2026-08-02) — e.g. the Prompt
@@ -207,7 +207,7 @@ function authorityRules(d: Readonly<TurnDecision>): string {
   return lines.map((l) => `- ${l}`).join('\n');
 }
 
-function capabilityLines(p: ModePolicy): string {
+function capabilityLines(p: Readonly<TurnPolicy>): string {
   const c = p.capabilityPolicy;
   const on: string[] = [];
   const off: string[] = [];
@@ -223,7 +223,7 @@ function capabilityLines(p: ModePolicy): string {
   return `Allowed: ${on.join(', ') || 'none'}\nNot allowed: ${off.join(', ') || 'none'}`;
 }
 
-function fallbackGuidance(d: Readonly<TurnDecision>, p: ModePolicy): string {
+function fallbackGuidance(d: Readonly<TurnDecision>, p: Readonly<TurnPolicy>): string {
   switch (d.groundingPolicy) {
     case 'STRICT_SOURCE_ONLY':
       return 'Answer only from the evidence. If it is not covered, say so plainly and stop — do not add speculation afterwards.';
@@ -848,7 +848,9 @@ export function composePrompt(input: ComposeInput): ComposedPrompt {
       : '',
     push('permanent_rules', `# Rules\n- ${PERMANENT_RULES}`),
     push('source_authority', authorityRules(d) ? `# Source authority\n${authorityRules(d)}` : ''),
-    push('mode', `# Mode\n${policy.name} — ${policy.purpose}`),
+    // Role line preserved verbatim from the former `general` mode policy so the
+    // composed prompt is unchanged by the Modes removal.
+    push('mode', '# Mode\nGeneral — Universal adaptive copilot for any meeting or conversation.'),
     push('grounding', `# Grounding\n${fallbackGuidance(d, policy)}`),
     push('follow_up', followUpGuidance(d, input.fallbackUsed, hasPriorConversation(d, input.conversationSummary), Boolean(packed.evidenceBlock))),
     push('absence_contract', absenceContract(evidence, input.withheldScopes)),

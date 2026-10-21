@@ -17,7 +17,7 @@
 // See docs/context-intelligence-v3/04_TARGET_ARCHITECTURE.md
 
 import type { QuestionType, ClaimType, RetrievalPath, SourceType } from '../contracts/types';
-import type { ModePolicy } from '../policies/mode-policy-registry';
+import type { TurnPolicy } from '../policies/answer-policy';
 import { CLAIM_AUTHORITY, claimAuthority } from '../policies/source-authority-policy';
 import { isRetrievalFixEnabled } from '../contracts/retrieval-flags';
 
@@ -34,7 +34,7 @@ const LEGACY_CANDIDATE_PERSON_RE = /\b(the candidate|candidate'?s?)\b/;
 
 export interface ClassificationInput {
   resolvedQuestion: string;
-  policy: ModePolicy;
+  policy: Readonly<TurnPolicy>;
   isFollowUp: boolean;
   /** True when the surface supplied screen content for this turn. */
   hasScreenContext?: boolean;
@@ -1545,7 +1545,7 @@ export function classifyTurn(input: ClassificationInput): Classification {
     // knowledge, retrieve nothing (there is nothing authorized to retrieve), and
     // let the answer disclose that this mode cannot source it.
     path = 'GROUNDED'; shouldRetrieve = false;
-    reason = `question requires ${unsupportedInMode.join(',')}, which mode "${input.policy.id}" does not authorize`;
+    reason = `question requires ${unsupportedInMode.join(',')}, which the turn policy does not authorize`;
   } else if (types.includes('AMBIGUOUS') || followUp) {
     path = 'GROUNDED'; shouldRetrieve = requiredSourceTypes.length > 0 || followUp;
     reason = followUp ? 'follow-up may reference grounded content by pronoun' : 'ambiguous question — retrieve conservatively';

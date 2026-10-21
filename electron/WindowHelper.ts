@@ -993,6 +993,27 @@ export class WindowHelper {
 
     this.attachRendererDiagnostics(this.overlayWindow, 'overlay');
 
+    // DIAGNOSTIC (2026-10-21): the launcher gets NATIVELY_OPEN_DEVTOOLS above,
+    // but the overlay — where a live interview session actually spends its
+    // time, and where a "Maximum update depth exceeded" React render-loop was
+    // observed repeating nonstop with no way to localize it — had no such
+    // escape hatch. attachRendererDiagnostics' console-message forwarder only
+    // captures the FIRST string argument of a console.error call (Electron's
+    // console-message event gives no access to additional args), so React's
+    // own component-stack argument for this exact warning never reaches
+    // natively_debug.log — only the generic one-line message, repeated
+    // forever, with nothing to pinpoint which component is looping. Opening
+    // DevTools on the overlay under the same env var gives direct access to
+    // that component stack the next time this reproduces.
+    if (process.env.NATIVELY_OPEN_DEVTOOLS === '1') {
+      try {
+        this.overlayWindow.webContents.openDevTools({ mode: 'detach' });
+        console.warn('[Diag] NATIVELY_OPEN_DEVTOOLS=1 → overlay DevTools opened (detached)');
+      } catch (e: any) {
+        console.warn('[Diag] overlay openDevTools failed:', e?.message || e);
+      }
+    }
+
     // --- 2b. Overlay auxiliary windows (pill + resize toggle) ---
     this.createOverlayAuxWindows(startUrl);
 

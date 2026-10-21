@@ -34,10 +34,8 @@ const LOAD_TIMEOUT_MS = 5000;
 
 export interface RouterInput {
   turn: string;
-  mode: string;
   channel: string;
   history?: string[];
-  modeHasReferenceFiles?: boolean;
 }
 
 type Pending = { resolve: (v: any) => void; reject: (e: any) => void; timer: NodeJS.Timeout };
@@ -227,8 +225,8 @@ export class RouterModel {
       const r = await this.post({
         type: 'classify',
         input: {
-          turn: input.turn, mode: input.mode, channel: input.channel,
-          history: input.history ?? [], modeHasReferenceFiles: !!input.modeHasReferenceFiles,
+          turn: input.turn, channel: input.channel,
+          history: input.history ?? [],
         },
       }, budget);
       this.loaded = true;

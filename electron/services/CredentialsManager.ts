@@ -104,6 +104,8 @@ export interface StoredCredentials {
     claudeApiKey?: string;
     deepseekApiKey?: string;
     nvidiaNimApiKey?: string;
+    /** TypeSafe/Jev judge gate (electron/intelligence/autoAnswer/JevGate.ts) — not an answer-generation provider, so it's not in PreferredModelProvider. */
+    jevApiKey?: string;
     litellmApiKey?: string;
     litellmBaseURL?: string;
     /** Manual output ceiling for LiteLLM-proxied models. Unset → Auto (per-model via /model/info). */
@@ -807,6 +809,10 @@ export class CredentialsManager {
         return this.storedOrEnv(this.credentials.nvidiaNimApiKey, 'NVIDIA_NIM_API_KEY');
     }
 
+    public getJevApiKey(): string | undefined {
+        return this.storedOrEnv(this.credentials.jevApiKey, 'JEV_API_KEY');
+    }
+
     /** Persisted loopback-scoped companion-extension token (stable across restarts). */
     public getPhoneMirrorToken(): string | undefined {
         return this.credentials.phoneMirrorToken;
@@ -1205,6 +1211,14 @@ export class CredentialsManager {
         this.credentials.groqApiKey = trimmed || undefined;
         this.saveCredentials();
         console.log('[CredentialsManager] Groq API Key updated');
+    }
+
+    public setJevApiKey(key: string): void {
+        if (this.refuseWriteWhileDegraded('set jev api key')) return;
+        const trimmed = (key || '').trim();
+        this.credentials.jevApiKey = trimmed || undefined;
+        this.saveCredentials();
+        console.log('[CredentialsManager] Jev API Key updated');
     }
 
     public setOpenaiApiKey(key: string): void {

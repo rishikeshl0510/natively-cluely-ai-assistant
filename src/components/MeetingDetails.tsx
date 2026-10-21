@@ -1,12 +1,11 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useId, useMemo } from 'react';
 import { useT } from '../i18n';
 import { useResolvedTheme } from '../hooks/useResolvedTheme';
-import { ArrowLeft, Search, Mail, Link, ChevronDown, Play, ArrowUp, Copy, Check, MoreHorizontal, Settings, ArrowRight, RefreshCw, Info, Eye, EyeOff, History, Pencil, X, ChevronRight } from 'lucide-react';
+import { ArrowLeft, Search, Mail, Link, ChevronDown, Play, Copy, Check, MoreHorizontal, Settings, ArrowRight, RefreshCw, Info, Eye, EyeOff, History, Pencil, X, ChevronRight } from 'lucide-react';
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
 import { genMessageId } from '../utils/messageId';
 import { mapLanguageForPrism, isBlockCode } from '../utils/prismLanguage';
 import { registerPrismLanguages } from '../utils/registerPrismLanguages';
-import MeetingChatOverlay from './MeetingChatOverlay';
 import EditableTextBlock from './EditableTextBlock';
 import NativelyLogo from './icon.png';
 import ReactMarkdown from 'react-markdown';
@@ -859,7 +858,6 @@ interface Meeting {
         risks?: Array<{ id?: string; text: string; severity: 'low' | 'medium' | 'high'; confidence?: 'high' | 'medium' | 'low'; evidence?: Evidence[] }>;
         timeline?: Array<{ id?: string; timestampMs?: number; title: string; description?: string; type: string; evidence?: Evidence[] }>;
         sourceQuality?: { transcriptCoverage: number; speakerQuality: 'good' | 'mixed' | 'poor'; actionItemConfidence: 'high' | 'medium' | 'low'; warnings: string[] };
-        mode?: { selectedModeId?: string; selectedModeName?: string; selectedTemplateType?: string; detectedModeId?: string; detectedModeName?: string; detectedConfidence?: number; summaryModeUsed?: string };
         generation?: { strategy?: string; chunkCount?: number; durationMs?: number; warnings?: string[] };
         speakerLabels?: Record<string, string>;
         crossMeeting?: { stillOpen?: string[] };
@@ -1186,10 +1184,7 @@ const MeetingDetails: React.FC<MeetingDetailsProps> = ({ meeting: initialMeeting
     // We need local state for the meeting object to reflect optimistic updates
     const [meeting, setMeeting] = useState<Meeting>(initialMeeting);
     const [activeTab, setActiveTab] = useState<'summary' | 'transcript' | 'usage'>('summary');
-    const [query, setQuery] = useState('');
     const [isCopied, setIsCopied] = useState(false);
-    const [isChatOpen, setIsChatOpen] = useState(false);
-    const [submittedQuery, setSubmittedQuery] = useState('');
 
     // Stable client-side keys for the action-item and key-point lists. The
     // persisted shape is string[], so React keyed the rows by index, but the
@@ -1213,7 +1208,6 @@ const MeetingDetails: React.FC<MeetingDetailsProps> = ({ meeting: initialMeeting
     const v3Risks = meeting.detailedSummary?.risks || [];
     const v3Tldr = meeting.detailedSummary?.tldr || [];
     const v3WhatChanged = meeting.detailedSummary?.whatChanged || [];
-    const v3Mode = meeting.detailedSummary?.mode;
     const v3SummaryStatus = meeting.summaryStatus;
 
     // Post-meeting generation state. `isSummaryGenerating` drives the skeleton;
@@ -1537,11 +1531,11 @@ const MeetingDetails: React.FC<MeetingDetailsProps> = ({ meeting: initialMeeting
         } catch { /* swallow */ }
     };
 
-    const handleRegenerate = async (templateType?: string) => {
+    const handleRegenerate = async () => {
         if (isRegenerating || !window.electronAPI?.regenerateMeetingSummary) return;
         setIsRegenerating(true);
         try {
-            const res = await window.electronAPI.regenerateMeetingSummary(meeting.id, templateType ? { templateType } : undefined);
+            const res = await window.electronAPI.regenerateMeetingSummary(meeting.id);
             if (res?.success) await reloadMeeting();
         } catch { /* swallow */ } finally { setIsRegenerating(false); }
     };
@@ -1611,23 +1605,6 @@ const MeetingDetails: React.FC<MeetingDetailsProps> = ({ meeting: initialMeeting
         if (typeof ts !== 'number') return;
         setActiveTab('transcript');
         setPendingScrollTs(ts);
-    };
-
-    const handleSubmitQuestion = () => {
-        if (query.trim()) {
-            setSubmittedQuery(query);
-            if (!isChatOpen) {
-                setIsChatOpen(true);
-            }
-            setQuery('');
-        }
-    };
-
-    const handleInputKeyDown = (e: React.KeyboardEvent) => {
-        if (e.key === 'Enter' && query.trim()) {
-            e.preventDefault();
-            handleSubmitQuestion();
-        }
     };
 
     const handleCopy = async () => {
@@ -2057,33 +2034,6 @@ ${meeting.detailedSummary.keyPoints?.map(item => `- ${item}`).join('\n') || 'Non
                                             </span>
                                         )}
                                     </motion.div>
-                                )}
-
-                                {/* 3. Mode auto-detect suggestion */}
-                                {isV3Summary && v3Mode?.detectedModeName && v3Mode?.detectedConfidence != null && v3Mode.detectedConfidence >= 0.5 &&
-                                  v3Mode.detectedModeName !== v3Mode.selectedModeName && (
-                                    <motion.button
-                                        type="button"
-                                        onClick={() => handleRegenerate(v3Mode.detectedModeId ? undefined : (v3Mode.detectedModeName || '').toLowerCase())}
-                                        disabled={isRegenerating}
-                                        initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 6 }}
-                                        animate={prefersReducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
-                                        whileTap={prefersReducedMotion || isRegenerating ? undefined : { scale: 0.99, transition: { duration: 0.1 } }}
-                                        transition={{ duration: 0.24, ease: [0.25, 0.46, 0.45, 0.94], delay: prefersReducedMotion ? 0 : 0.06 }}
-                                        className="mb-5 w-full text-left flex items-center justify-between gap-3 px-4 py-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.11] active:bg-white/[0.06] disabled:opacity-40 transition-colors duration-150 group"
-                                    >
-                                        <div className="min-w-0">
-                                            <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-text-tertiary mb-1">
-                                                {v3Mode.selectedModeName ? `${t('This looks like a')} ${v3Mode.detectedModeName}` : t('Better template available')}
-                                            </p>
-                                            <p className="text-[14px] font-semibold text-text-primary tracking-[-0.01em] truncate leading-tight">
-                                                {isRegenerating
-                                                    ? t('Regenerating…')
-                                                    : <>{t('Regenerate notes as')} <span className="text-accent-primary">{v3Mode.detectedModeName}</span></>}
-                                            </p>
-                                        </div>
-                                        <ChevronRight className="shrink-0 w-4 h-4 text-text-tertiary group-hover:text-accent-primary group-hover:translate-x-0.5 transition-all duration-150" strokeWidth={2} />
-                                    </motion.button>
                                 )}
 
                                 {/* 4. Cross-meeting recall — still-open carryover from prior meetings (Phase 13). */}
@@ -2682,50 +2632,6 @@ ${meeting.detailedSummary.keyPoints?.map(item => `- ${item}`).join('\n') || 'Non
                     </div>
                 </motion.div>
             </main>
-
-            {/* Floating Footer (Ask Bar) */}
-            <div className={`absolute bottom-0 left-0 right-0 p-6 flex justify-center pointer-events-none ${isChatOpen ? 'z-50' : 'z-20'}`}>
-                <div className="w-full max-w-[440px] relative group pointer-events-auto">
-                    {/* Dark Glass Effect Input (Matching Reference) */}
-                    <input
-                        type="text"
-                        value={query}
-                        onChange={(e) => setQuery(e.target.value)}
-                        onKeyDown={handleInputKeyDown}
-                        placeholder={t("Ask about this meeting...")}
-                        className="w-full pl-5 pr-12 py-3 bg-transparent backdrop-blur-[24px] backdrop-saturate-[140%] shadow-[0_8px_30px_rgb(0,0,0,0.12)] border border-white/20 rounded-full text-sm text-text-primary placeholder-text-tertiary/70 focus:outline-none transition-shadow duration-200"
-                    />
-                    <button
-                        onClick={handleSubmitQuestion}
-                        className={`absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-full transition-all duration-200 border border-white/5 ${query.trim() ? 'bg-text-primary text-bg-primary hover:scale-105' : 'bg-bg-item-active text-text-primary hover:bg-bg-item-hover'
-                            }`}
-                    >
-                        <ArrowUp size={16} className="transform rotate-45" />
-                    </button>
-                </div>
-            </div>
-
-            {/* Chat Overlay */}
-            <MeetingChatOverlay
-                isOpen={isChatOpen}
-                onClose={() => {
-                    setIsChatOpen(false);
-                    setQuery('');
-                    setSubmittedQuery('');
-                }}
-                meetingContext={{
-                    id: meeting.id,  // Required for RAG queries
-                    title: meeting.title,
-                    summary: meeting.detailedSummary?.overview,
-                    keyPoints: meeting.detailedSummary?.keyPoints,
-                    actionItems: meeting.detailedSummary?.actionItems,
-                    transcript: meeting.transcript
-                }}
-                initialQuery={submittedQuery}
-                onNewQuery={(newQuery) => {
-                    setSubmittedQuery(newQuery);
-                }}
-            />
         </div>
     );
 };

@@ -1,8 +1,14 @@
 // electron/llm/turnSourceDecision.ts
 //
-// Lossless per-turn interpretation of a persisted ModeSourceContract.
+// Lossless per-turn interpretation of an optional SourceContract.
 // `sourceAuthority` describes the default owner; allowedExplicitSwitches is
-// the user's exact permission set for explicit source requests.
+// the exact permission set for explicit source requests.
+//
+// The contract used to be persisted per user-facing mode (ModesManager); the
+// Modes system was removed in 2026-10 and no production caller supplies one
+// any more, so every live turn takes the no-contract path
+// (authority 'ask_if_ambiguous'). The contract-driven branches are kept as a
+// pure, tested library surface.
 //
 // This module is the canonical AUTHORITY for "what sources does this
 // turn consume" — every answer surface (manual chat, WTA, phone mirror,
@@ -35,19 +41,35 @@
 // The decision is consulted by:
 //   - SourceAuthorityKernel.build (issues capabilities from
 //     decision.allowedEvidenceKinds instead of re-deriving owner → caps)
-//   - customModeExecutionContract.buildCustomModeExecutionContract
-//     (computes allowed/forbidden Sets from decision.allowedEvidenceKinds)
 //   - sourceOwnership.resolveSourceOwnership (legacy owner boolean) via
 //     adaptTurnSourceDecision
 //   - finalPromptValidation.validateFinalPromptEvidence (last provider
 //     boundary; checks the rendered prompt contains every required
 //     evidence ID)
 
-import type {
-  ModeSourceAuthority,
-  ModeSourceContract,
-  ModeSourceSwitch,
-} from '../services/modeSourceContract';
+/** Who owns ambiguous nouns by default under a contract. */
+export type SourceContractOwner = 'reference_files' | 'profile' | 'transcript' | 'mixed' | 'clarify';
+
+/** A source family a turn may explicitly switch to. */
+export type SourceSwitch = 'reference_files' | 'profile' | 'job_description' | 'transcript';
+
+export type SourceAuthorityLevel =
+  | 'reference_files_only'
+  | 'reference_files_primary'
+  | 'reference_files_plus_transcript'
+  | 'profile_only'
+  | 'profile_plus_transcript'
+  | 'transcript_only'
+  | 'general_mixed'
+  | 'ask_if_ambiguous';
+
+/** The slice of a source contract the per-turn kernels read. */
+export interface SourceContract {
+  defaultOwner: SourceContractOwner;
+  allowedExplicitSwitches: SourceSwitch[];
+  sourceAuthority: SourceAuthorityLevel;
+}
+
 
 export type TurnSourceOwner =
   | 'reference_files'
@@ -89,9 +111,9 @@ export interface TurnSourceAvailability {
 }
 
 export interface TurnSourceDecision {
-  sourceAuthority: ModeSourceAuthority;
-  defaultOwner: ModeSourceContract['defaultOwner'] | null;
-  allowedExplicitSwitches: ModeSourceSwitch[];
+  sourceAuthority: SourceAuthorityLevel;
+  defaultOwner: SourceContract['defaultOwner'] | null;
+  allowedExplicitSwitches: SourceSwitch[];
   /** Compatibility primary request; use explicitRequests for comparisons. */
   explicitRequest: ExplicitSourceSwitch;
   /** Every explicitly named family for comparison/synthesis turns. */
@@ -103,13 +125,13 @@ export interface TurnSourceDecision {
   reasonCode: string;
 }
 
-const REFERENCE_AUTHORITIES = new Set<ModeSourceAuthority>([
+const REFERENCE_AUTHORITIES = new Set<SourceAuthorityLevel>([
   'reference_files_only',
   'reference_files_primary',
   'reference_files_plus_transcript',
 ]);
 
-const STRICT_AUTHORITIES = new Set<ModeSourceAuthority>([
+const STRICT_AUTHORITIES = new Set<SourceAuthorityLevel>([
   'reference_files_only',
   'reference_files_plus_transcript',
   'transcript_only',
@@ -119,7 +141,7 @@ const uniq = <T>(values: T[]): T[] => [...new Set(values)];
 
 const profileKinds = (): TurnEvidenceKind[] => ['profile_resume', 'projects'];
 
-function legacySwitches(authority: ModeSourceAuthority): ModeSourceSwitch[] {
+function legacySwitches(authority: SourceAuthorityLevel): SourceSwitch[] {
   // Pre-revision-1 contract had every switch always listed. Keep the legacy
   // shape for the legacy comparison-turn path: a reference_files_primary
   // mode (the most common new authority) historically granted every switch.
@@ -129,9 +151,9 @@ function legacySwitches(authority: ModeSourceAuthority): ModeSourceSwitch[] {
 }
 
 function result(input: {
-  authority: ModeSourceAuthority;
-  contract: Pick<ModeSourceContract, 'defaultOwner'> | null;
-  switches: ModeSourceSwitch[];
+  authority: SourceAuthorityLevel;
+  contract: Pick<SourceContract, 'defaultOwner'> | null;
+  switches: SourceSwitch[];
   requests?: RequestedSource[];
   outcome: TurnSourceDecisionOutcome;
   owner: TurnSourceOwner;
@@ -155,9 +177,9 @@ function result(input: {
 }
 
 function unavailable(
-  authority: ModeSourceAuthority,
-  contract: Pick<ModeSourceContract, 'defaultOwner'> | null,
-  switches: ModeSourceSwitch[],
+  authority: SourceAuthorityLevel,
+  contract: Pick<SourceContract, 'defaultOwner'> | null,
+  switches: SourceSwitch[],
   requests: RequestedSource[],
   reasonCode: string,
 ): TurnSourceDecision {
@@ -173,9 +195,9 @@ function unavailable(
 }
 
 function denied(
-  authority: ModeSourceAuthority,
-  contract: Pick<ModeSourceContract, 'defaultOwner'> | null,
-  switches: ModeSourceSwitch[],
+  authority: SourceAuthorityLevel,
+  contract: Pick<SourceContract, 'defaultOwner'> | null,
+  switches: SourceSwitch[],
   requests: RequestedSource[],
   reasonCode: string,
 ): TurnSourceDecision {
@@ -191,10 +213,10 @@ function denied(
 }
 
 function defaultDecision(
-  authority: ModeSourceAuthority,
-  contract: Pick<ModeSourceContract, 'defaultOwner'> | null,
+  authority: SourceAuthorityLevel,
+  contract: Pick<SourceContract, 'defaultOwner'> | null,
   availability: TurnSourceAvailability,
-  switches: ModeSourceSwitch[],
+  switches: SourceSwitch[],
 ): TurnSourceDecision {
   if (REFERENCE_AUTHORITIES.has(authority)) {
     if (!availability.hasReferenceFiles) {
@@ -303,7 +325,7 @@ function defaultDecision(
 
 /** True iff `source` matches the persisted defaultOwner for this contract. */
 function defaultSourceIsAddressable(
-  contract: Pick<ModeSourceContract, 'defaultOwner'> | null,
+  contract: Pick<SourceContract, 'defaultOwner'> | null,
   source: RequestedSource,
 ): boolean {
   return (source === 'reference_files' && contract?.defaultOwner === 'reference_files')
@@ -313,7 +335,7 @@ function defaultSourceIsAddressable(
 
 /**
  * Resolve the canonical per-turn source decision from:
- *  - The persisted ModeSourceContract (the user's exact allowlist)
+ *  - The persisted SourceContract (the user's exact allowlist)
  *  - The explicit source request(s) parsed from the question text
  *  - The current availability signals (e.g. is a résumé actually loaded?)
  *
@@ -323,9 +345,9 @@ function defaultSourceIsAddressable(
  */
 export function resolveTurnSourceDecision(input: {
   sourceContract?:
-    | Pick<ModeSourceContract, 'defaultOwner' | 'allowedExplicitSwitches' | 'sourceAuthority'>
+    | Pick<SourceContract, 'defaultOwner' | 'allowedExplicitSwitches' | 'sourceAuthority'>
     | null;
-  persistedSourceAuthority?: ModeSourceAuthority | null;
+  persistedSourceAuthority?: SourceAuthorityLevel | null;
   /** Backward-compatible scalar input. */
   explicitRequest?: ExplicitSourceSwitch;
   /** Every explicitly named family for comparison/synthesis turns. */

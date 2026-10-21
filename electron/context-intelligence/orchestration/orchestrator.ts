@@ -18,8 +18,7 @@ import type {
   RetrievalPlan, ClaimRequirement, SourceType, Answerability, ClaimType,
 } from '../contracts/types';
 import { freezeTurnDecision } from '../contracts/types';
-import { resolveModePolicy, generalKnowledgeAllowed, type ModePolicy } from '../policies/mode-policy-registry';
-import { resolveAnswerPolicy, type AnswerPolicy } from '../policies/answer-policy';
+import { TURN_POLICY, generalKnowledgeAllowed, type TurnPolicy } from '../policies/answer-policy';
 import { CLAIM_AUTHORITY, claimAuthority } from '../policies/source-authority-policy';
 import { isRetrievalFixEnabled } from '../contracts/retrieval-flags';
 import { classifyTurn, isBareFollowUp, stripSttFillers } from '../question/turn-classifier';
@@ -29,18 +28,8 @@ export interface AnswerRequest {
   requestId: string;
   requestSequence: number;
   surface: AnswerSurface;
-  modeId: string;
   scope: EvidenceScope;
   sessionId: string;
-
-  /**
-   * The user's per-mode grounding choice (§6) — one of exactly two values, from
-   * the Answer policy control. Optional: absent means the mode default applies.
-   * This can TIGHTEN grounding (strict) or restore the default; it can never
-   * authorize a source — resolveAnswerPolicy maps it onto GroundingPolicy and
-   * nothing else.
-   */
-  userAnswerPolicy?: AnswerPolicy | null;
 
   /** Manual input ALWAYS wins over transcript extraction (§12.2). */
   manualQuestion?: string;
@@ -55,22 +44,20 @@ export interface AnswerRequest {
   questionConfidence?: number;
   isFollowUp?: boolean;
   hasScreenContext?: boolean;
-  /** True when the turn has real documents (mode attachments or hydrated
-   *  profile sources) — see ClassificationInput.hasAttachedDocuments. */
+  /** True when the turn has real documents (attachments or hydrated profile
+   *  sources) — see ClassificationInput.hasAttachedDocuments. */
   hasAttachedDocuments?: boolean;
   /** Attached file names — filename-role routing (glossary/formula). */
   attachedFileNames?: readonly string[];
 
   /**
-   * Source types the TURN adds to the mode's allowlist because of what is
-   * actually attached (deep-test D10, 2026-08-01). A custom mode is coerced to
-   * the `general` policy, whose allowlist has no CANDIDATE_FILE/JOB_DESCRIPTION
-   * — so a custom mode with a candidate résumé and a JD attached planned []
-   * for every job question and refused with STRICT_NOT_FOUND. The call sites
+   * Source types the TURN adds to the policy allowlist because of what is
+   * actually attached (deep-test D10, 2026-08-01): the turn policy's
+   * allowlist has no CANDIDATE_FILE/JOB_DESCRIPTION, so attached résumé/JD
+   * documents would otherwise plan [] for every job question. Call sites
    * derive these from the attached files' detected document shapes
    * (attachmentSourceTypeExtensions); this can only ever ADD types for
-   * documents the mode itself holds — it cannot reach profile pools or another
-   * mode's files, so source isolation is unchanged.
+   * documents the turn actually holds.
    */
   extraAllowedSourceTypes?: SourceType[];
 }
@@ -109,7 +96,7 @@ function resolveQuestion(req: AnswerRequest): { resolved: string; source: 'manua
 }
 
 function buildClaimRequirements(
-  policy: ModePolicy,
+  policy: Readonly<TurnPolicy>,
   claimTypes: string[],
   clauses: Partial<Record<string, string>> = {},
 ): ClaimRequirement[] {
@@ -146,24 +133,11 @@ export function bareFragmentQuery(resolved: string, attachedFileNames: readonly 
 
 /** Decide ONCE. The result is deep-frozen; nothing downstream may reinterpret it. */
 export function decide(req: AnswerRequest): Readonly<TurnDecision> {
-  const basePolicy = resolveModePolicy(req.modeId);   // THROWS on unknown id — fails closed
-
-  // The user's Answer policy choice is applied ONCE, here, as an effective
-  // policy — before classification, deliberately: choosing "Only answer from
-  // references" makes a reference-holding mode document-centric, so factual
-  // questions become document claims instead of general-knowledge escapes.
-  // resolveAnswerPolicy can only move between the two exposed grounding values;
-  // it cannot reach OPEN_KNOWLEDGE and it cannot touch allowedSourceTypes.
-  const resolvedGrounding = resolveAnswerPolicy({
-    modeId: req.modeId, userChoice: req.userAnswerPolicy ?? null,
-  });
-  let policy: ModePolicy = resolvedGrounding.source === 'user_choice'
-    ? { ...basePolicy, groundingPolicy: resolvedGrounding.groundingPolicy }
-    : basePolicy;
+  let policy: Readonly<TurnPolicy> = TURN_POLICY;
 
   // Attachment-derived source types (deep-test D10). Additive and LOW priority:
-  // extras never displace the mode's primary source, they only make the claim →
-  // source intersection non-empty for documents the mode actually holds.
+  // extras never displace the primary source, they only make the claim →
+  // source intersection non-empty for documents the turn actually holds.
   const extra = (req.extraAllowedSourceTypes ?? [])
     .filter((s) => !policy.allowedSourceTypes.includes(s));
   if (extra.length) {
@@ -231,8 +205,7 @@ export function decide(req: AnswerRequest): Readonly<TurnDecision> {
     sessionId: req.sessionId,
     meetingId: req.scope.meetingId,
 
-    modeId: policy.id,
-    modePolicyVersion: policy.version,
+    policyVersion: policy.version,
 
     rawQuestion: req.manualQuestion ?? req.transcriptQuestion ?? '',
     resolvedQuestion: q.resolved,
@@ -923,8 +896,7 @@ export async function orchestrate(
     originalQuestion: originalQuestion || decision.rawQuestion,
     resolvedQuestion: decision.resolvedQuestion,
     resolutionConfidence: req.manualQuestion ? 1 : 0.7,
-    modeId: decision.modeId,
-    modePolicyVersion: decision.modePolicyVersion,
+    policyVersion: decision.policyVersion,
     questionTypes: decision.questionTypes,
     groundingPolicy: decision.groundingPolicy,
     authorizedSources: evidence.map((e) => ({

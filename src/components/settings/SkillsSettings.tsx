@@ -3,6 +3,7 @@ import { useT } from '../../i18n';
 import {
     Check,
     CheckCircle,
+    CircleAlert,
     FileCode,
     FileUp,
     FolderOpen,
@@ -90,6 +91,12 @@ export const SkillsSettings: React.FC = () => {
     // row can ever be in confirm-mode at once (clicking another row's trash
     // moves the focus, doesn't stack). null = no row awaiting confirmation.
     const [confirmingId, setConfirmingId] = useState<string | null>(null);
+    // Bulk delete — select several user-installed skills and remove them in
+    // one confirm. Built-ins never appear here (no checkbox renders for
+    // them, same gate as the per-row delete button below).
+    const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+    const [bulkDeleting, setBulkDeleting] = useState(false);
+    const [confirmingBulk, setConfirmingBulk] = useState(false);
     const [isDragging, setIsDragging] = useState(false);
     // Counter for dragenter/dragleave. A simple boolean flag would flicker
     // every time the cursor crossed a child boundary inside the card (icon,
@@ -98,6 +105,16 @@ export const SkillsSettings: React.FC = () => {
     // has fully exited the entire card.
     const dragDepthRef = useRef(0);
     const [showAdvanced, setShowAdvanced] = useState(false);
+    const [mcpStatus, setMcpStatus] = useState<Awaited<ReturnType<typeof window.electronAPI.getMcpServerStatus>> | null>(null);
+    const [showMcpTools, setShowMcpTools] = useState(false);
+
+    const loadMcpStatus = useCallback(async () => {
+        try {
+            if (typeof window.electronAPI?.getMcpServerStatus === 'function') {
+                setMcpStatus(await window.electronAPI.getMcpServerStatus());
+            }
+        } catch { /* best-effort — the card below shows "unknown" gracefully */ }
+    }, []);
 
     const loadSkills = useCallback(async () => {
         setLoading(true);
@@ -133,7 +150,8 @@ export const SkillsSettings: React.FC = () => {
 
     useEffect(() => {
         loadSkills();
-    }, [loadSkills]);
+        loadMcpStatus();
+    }, [loadSkills, loadMcpStatus]);
 
     // Auto-cancel the inline confirm state after 6s of inactivity so a stale
     // "Delete / Cancel" affordance never lingers if the user gets distracted
@@ -381,6 +399,41 @@ export const SkillsSettings: React.FC = () => {
         }
     };
 
+    const toggleSkillSelected = (id: string) => {
+        setSelectedIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(id)) next.delete(id); else next.add(id);
+            return next;
+        });
+    };
+
+    const commitBulkDelete = async () => {
+        if (typeof window.electronAPI?.skillsDelete !== 'function') {
+            setStatus(BRIDGE_MISSING_MSG);
+            setConfirmingBulk(false);
+            return;
+        }
+        if (selectedIds.size === 0) return;
+        setConfirmingBulk(false);
+        setSuccess(null);
+        setStatus(null);
+        setBulkDeleting(true);
+        try {
+            const ids = Array.from(selectedIds);
+            const results = await Promise.all(ids.map((id) => window.electronAPI.skillsDelete(id)));
+            const failedCount = results.filter((r) => !r?.success).length;
+            setSelectedIds(new Set());
+            await loadSkills();
+            if (failedCount > 0) {
+                setStatus(`${failedCount} of ${ids.length} could not be deleted.`);
+            } else {
+                setSuccess(`Deleted ${ids.length} ${ids.length === 1 ? 'skill' : 'skills'}.`);
+            }
+        } finally {
+            setBulkDeleting(false);
+        }
+    };
+
     // Toggle a skill's enabled state. Optimistic — flips the row immediately,
     // reconciles from the IPC result, and reverts + surfaces an error banner
     // if the main process refused (e.g. skill not found).
@@ -600,6 +653,45 @@ export const SkillsSettings: React.FC = () => {
                         </span>
                     )}
                 </div>
+
+                {selectedIds.size > 0 && (
+                    <div className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-accent-primary/10 px-3 py-1.5">
+                        <span className="text-[11px] text-text-primary">
+                            {selectedIds.size} {t('selected')}
+                        </span>
+                        <div className="flex items-center gap-2">
+                            <button onClick={() => setSelectedIds(new Set())} className="text-[11px] text-text-secondary hover:text-text-primary">
+                                {t('Clear')}
+                            </button>
+                            {confirmingBulk ? (
+                                <div className="flex items-center gap-2">
+                                    <button
+                                        onClick={() => setConfirmingBulk(false)}
+                                        className="px-2.5 py-1 rounded-md border border-border-subtle bg-bg-input text-text-secondary text-[11px] font-medium hover:bg-bg-elevated"
+                                    >
+                                        {t('Cancel')}
+                                    </button>
+                                    <button
+                                        onClick={commitBulkDelete}
+                                        disabled={bulkDeleting}
+                                        className="px-2.5 py-1 rounded-md bg-red-500 text-white text-[11px] font-semibold hover:bg-red-600 disabled:opacity-60"
+                                    >
+                                        {bulkDeleting ? t('Deleting…') : t('Confirm delete')}
+                                    </button>
+                                </div>
+                            ) : (
+                                <button
+                                    onClick={() => setConfirmingBulk(true)}
+                                    className="inline-flex items-center gap-1 rounded-md bg-red-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-600"
+                                >
+                                    <Trash2 size={12} />
+                                    {t('Delete {count}').replace('{count}', String(selectedIds.size))}
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                )}
+
                 <div className="space-y-1.5">
                     {skills.map((skill) => (
                         <div
@@ -615,6 +707,19 @@ export const SkillsSettings: React.FC = () => {
                                     renders — built-ins have no delete button
                                     because SkillsManager would refuse the call. */}
                                 <div className="flex items-center gap-2 min-w-0">
+                                    {/* Only user-installed skills are selectable — a built-in
+                                        can never be deleted (single or bulk), so giving it a
+                                        checkbox would just let it get "selected" into a bulk
+                                        action that always fails for it. */}
+                                    {skill.source !== 'builtin' && (
+                                        <input
+                                            type="checkbox"
+                                            checked={selectedIds.has(skill.id)}
+                                            onChange={() => toggleSkillSelected(skill.id)}
+                                            aria-label={t('Select {name}').replace('{name}', skill.name)}
+                                            className="shrink-0 accent-accent-primary"
+                                        />
+                                    )}
                                     <span className="text-sm font-medium text-text-primary truncate">
                                         {skill.name}
                                     </span>
@@ -699,6 +804,75 @@ export const SkillsSettings: React.FC = () => {
                     )}
                 </div>
             </div>
+
+            {/* MCP server visibility (2026-10-21): Natively's own MCP server
+                (mcp-server/index.mjs) lets an MCP-connected agent create/list
+                skills and knowledge docs directly. It's a SEPARATE process
+                spawned by the MCP CLIENT (Claude Code/Desktop), not by this
+                app — Natively has no socket or shared state with it, so this
+                card can only show whether the server is INSTALLED and ready
+                to be spawned, never whether a client currently has it
+                connected. Labelled explicitly as such so "Ready" is never
+                read as "currently running". */}
+            {mcpStatus && (
+                <div className="bg-bg-card rounded-xl border border-border-subtle p-4 space-y-2">
+                    <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2 min-w-0">
+                            {mcpStatus.installed ? (
+                                <CheckCircle size={14} className="text-green-500 shrink-0" />
+                            ) : (
+                                <CircleAlert size={14} className="text-text-tertiary shrink-0" />
+                            )}
+                            <h4 className="text-sm font-semibold text-text-primary truncate">
+                                {t('MCP server')}
+                            </h4>
+                            {mcpStatus.version && (
+                                <span className="px-1.5 py-0.5 rounded-md border border-border-subtle bg-bg-input text-[10px] text-text-tertiary shrink-0">
+                                    v{mcpStatus.version}
+                                </span>
+                            )}
+                        </div>
+                        <button
+                            onClick={loadMcpStatus}
+                            className="shrink-0 flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-border-subtle bg-bg-subtle/30 hover:bg-bg-subtle text-[11px] font-medium text-text-secondary hover:text-text-primary"
+                        >
+                            <RefreshCw size={11} />
+                            {t('Refresh')}
+                        </button>
+                    </div>
+                    <p className="text-xs text-text-secondary leading-relaxed">
+                        {mcpStatus.installed
+                            ? t('Ready — ')
+                            : t('Not set up — ')}
+                        {mcpStatus.reason === 'packaged_build_excludes_mcp_server'
+                            ? t("this build doesn't include the MCP server (dev-only).")
+                            : mcpStatus.installed
+                                ? t('an MCP client (Claude Code, Claude Desktop) can connect to it and manage Skills and Interview Knowledge directly.')
+                                : !mcpStatus.depsInstalled
+                                    ? t('dependencies are not installed — run npm install inside mcp-server/.')
+                                    : t('the server entry point could not be found.')}
+                    </p>
+                    <p className="text-[11px] font-mono text-text-tertiary">
+                        {t('This shows setup status only — Natively cannot see whether a client currently has it connected.')}
+                    </p>
+                    <button
+                        onClick={() => setShowMcpTools((v) => !v)}
+                        className="text-[11px] font-semibold uppercase tracking-wider text-text-tertiary hover:text-text-secondary transition-colors"
+                    >
+                        {showMcpTools ? '▾' : '▸'} {t('{count} tools').replace('{count}', String(mcpStatus.tools.length))}
+                    </button>
+                    {showMcpTools && (
+                        <ul className="space-y-1.5 pt-1">
+                            {mcpStatus.tools.map((tool) => (
+                                <li key={tool.name} className="text-[11px]">
+                                    <span className="font-mono text-text-primary">{tool.name}</span>
+                                    <span className="text-text-tertiary"> — {tool.description}</span>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+                </div>
+            )}
 
             {/* Advanced escape hatch — preserved from the pre-upload UI so
                 power users can still drop files directly into the folder. */}

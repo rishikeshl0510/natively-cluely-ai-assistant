@@ -35,14 +35,31 @@ import {
 } from './codingContract';
 import { codingFormatDirective, type ExplicitCodingContract } from './codingFollowup';
 import type { CodingTaskKind } from './codingPromptSignals';
-import type { ModeTemplateType } from './modeProfiles';
 
 // ==========================================
 // Types
 // ==========================================
 
-/** Repo mode ids (hyphenated, matching ModesManager) plus 'custom'. */
-export type PromptSystemV2Mode = ModeTemplateType | 'custom';
+/**
+ * Keys of the MODES / MODE_SPEAKER prompt-text tables below.
+ *
+ * The user-facing Modes system (ModesManager) was removed in 2026-10: every
+ * production surface now composes as 'general', which already absorbed the
+ * interview / technical / lecture / seminar guidance. The remaining entries are
+ * kept as preserved prompt TEXT (and remain addressable by the pure composer
+ * for evals), but nothing in the live app selects them any more.
+ */
+export type PromptSystemV2Mode =
+    | 'general'
+    | 'looking-for-work'
+    | 'sales'
+    | 'recruiting'
+    | 'team-meet'
+    | 'lecture'
+    | 'technical-interview'
+    | 'seminar'
+    | 'call-center'
+    | 'custom';
 
 export type PromptSystemV2Action =
     | 'assist'
@@ -61,12 +78,13 @@ export type PromptSystemV2Action =
 export type PromptTierV2 = 'cloud' | 'local';
 
 export interface BuildSystemPromptV2Input {
-    mode: PromptSystemV2Mode;
+    /** Prompt-text table key. Defaults to 'general' — the only key any live
+     *  surface uses since the Modes system was removed. */
+    mode?: PromptSystemV2Mode;
     action: PromptSystemV2Action;
     tier?: PromptTierV2;
-    /** Custom-mode instructions (escaped + capped to 1,200 chars, matching
-     *  ModesManager.PINNED_INSTRUCTIONS_MAX_CHARS). Only rendered for
-     *  mode === 'custom'. */
+    /** User-authored pinned instructions (escaped + capped to
+     *  CUSTOM_INSTRUCTIONS_MAX_CHARS), rendered as <custom_instructions>. */
     customInstructions?: string;
     /** SEMANTIC coding-task activation: when the caller's routing classified
      *  the CURRENT TURN as a coding problem (AnswerPlanner isCodingAnswerType),
@@ -187,7 +205,7 @@ function escapeXmlV2(value: string): string {
     });
 }
 
-/** Matches ModesManager.PINNED_INSTRUCTIONS_MAX_CHARS — the existing cap. */
+/** Hard cap for user-authored pinned instructions (~300 tokens). */
 export const CUSTOM_INSTRUCTIONS_MAX_CHARS = 1_200;
 
 function cleanCustomInstructions(value: string | undefined): string {
@@ -757,7 +775,7 @@ export function getV2PromptDescriptor(prompt: string | undefined | null): V2Prom
  */
 export function buildSystemPromptV2(input: BuildSystemPromptV2Input): string {
     const tier: PromptTierV2 = input.tier ?? 'cloud';
-    const mode = MODES[input.mode] ? input.mode : 'general';
+    const mode: PromptSystemV2Mode = input.mode && MODES[input.mode] ? input.mode : 'general';
     const action = ACTIONS[input.action] ? input.action : 'answer';
 
     const parts = [
@@ -1091,14 +1109,6 @@ export function isPromptSystemV2Enabled(): boolean {
 // Legacy-route resolution (the compatibility adapter)
 // ==========================================
 
-/** Map a repo ActiveModeInfo-ish shape onto a v2 mode id. */
-export function v2ModeForActiveMode(activeMode: { templateType?: string; isCustom?: boolean } | null | undefined): PromptSystemV2Mode {
-    if (!activeMode) return 'general';
-    if (activeMode.isCustom) return 'custom';
-    const t = activeMode.templateType as PromptSystemV2Mode | undefined;
-    return t && MODES[t] ? t : 'general';
-}
-
 /** Map LLMHelper.getPromptTier() ('tiny' | 'full') onto a v2 tier. A large
  *  local model keeps the cloud core — same policy as today, where local-large
  *  receives the full prompts. */
@@ -1109,11 +1119,7 @@ export function v2TierForPromptTier(promptTier: string | undefined): PromptTierV
 export interface ResolveActionPromptInput {
     action: PromptSystemV2Action;
     tier: PromptTierV2;
-    /** Pass the active-mode snapshot when the caller already has one (or a
-     *  pinned one). `undefined` → fetched from ModesManager defensively;
-     *  `null` → explicitly no mode (composes as 'general'). */
-    activeMode?: { templateType?: string; isCustom?: boolean } | null;
-    /** Custom-mode instructions (only rendered when the active mode is custom). */
+    /** User-authored pinned instructions, rendered as <custom_instructions>. */
     customInstructions?: string;
     /** Caller routing classified the current turn as a coding task — attaches
      *  the coding contract in ANY mode (see BuildSystemPromptV2Input). */
@@ -1138,17 +1144,8 @@ export interface ResolveActionPromptInput {
 export function resolveV2SystemPrompt(input: ResolveActionPromptInput): string | null {
     if (!isPromptSystemV2Enabled()) return null;
     try {
-        let activeMode = input.activeMode;
-        if (activeMode === undefined) {
-            try {
-                const { ModesManager } = require('../services/ModesManager');
-                activeMode = ModesManager.getInstance().getActiveModeInfo?.() ?? null;
-            } catch {
-                activeMode = null;
-            }
-        }
         return buildSystemPromptV2({
-            mode: v2ModeForActiveMode(activeMode),
+            mode: 'general',
             action: input.action,
             tier: input.tier,
             customInstructions: input.customInstructions,

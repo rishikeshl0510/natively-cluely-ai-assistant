@@ -19,7 +19,8 @@ import type {
 } from '../contracts/types';
 import type { FallbackUsed } from '../observability/answer-trace';
 
-export const CONTEXT_DEBUG_SCHEMA_VERSION = 1;
+/** 2: the per-mode `mode` block / identity.modeId were replaced by `policy` when the Modes system was removed. */
+export const CONTEXT_DEBUG_SCHEMA_VERSION = 2;
 
 export type ContextDebugLevel = 'off' | 'standard' | 'verbose';
 
@@ -29,8 +30,6 @@ export interface ContextDebugIdentity {
   turnId: string;
   requestId: string;
   conversationGeneration: number;
-  modeId: string;
-  modeUniqueId?: string;
   surface: string;
 }
 
@@ -106,7 +105,6 @@ export interface ContextDebugPrecedenceSource {
 export interface ContextDebugError {
   stage:
     | 'question_resolution'
-    | 'mode_policy'
     | 'source_manifest'
     | 'source_planning'
     | 'retrieval'
@@ -134,15 +132,11 @@ export interface ContextDebugTurnComplete {
     durationMs: number;
   };
 
-  mode: {
-    canonicalId: string;
-    uniqueId?: string;
-    name?: string;
-    type: 'default' | 'custom';
+  policy: {
     /** The repo's GroundingPolicy vocabulary, verbatim — no second vocabulary. */
     knowledgePolicy: GroundingPolicy;
     policyVersion?: string;
-    /** Attachment-derived source-type extensions in effect (custom modes). */
+    /** Attachment-derived source-type extensions in effect. */
     extraAllowedSourceTypes?: string[];
   };
 
@@ -167,7 +161,7 @@ export interface ContextDebugTurnComplete {
   };
 
   availableSources: {
-    modeAttachmentCount: number;
+    attachmentCount: number;
     profileResumeCount: number;
     profileJobDescriptionCount: number;
     profileFactCount: number;

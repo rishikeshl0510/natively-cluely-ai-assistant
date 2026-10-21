@@ -1,7 +1,7 @@
 import * as crypto from 'crypto';
 import { DynamicAction, EvidenceRef } from './DynamicAction';
 import { DynamicActionStore } from './DynamicActionStore';
-import { DynamicActionDetector, MODE_TRIGGERS } from './DynamicActionDetector';
+import { DynamicActionDetector, DYNAMIC_ACTION_TRIGGERS } from './DynamicActionDetector';
 
 export class DynamicActionEngine {
     private store: DynamicActionStore;
@@ -9,7 +9,7 @@ export class DynamicActionEngine {
 
     constructor(
         store: DynamicActionStore = new DynamicActionStore(),
-        detector: DynamicActionDetector = new DynamicActionDetector(MODE_TRIGGERS)
+        detector: DynamicActionDetector = new DynamicActionDetector(DYNAMIC_ACTION_TRIGGERS)
     ) {
         this.store = store;
         this.detector = detector;
@@ -18,16 +18,14 @@ export class DynamicActionEngine {
     detectActions(params: {
         transcript: string;
         speaker?: string;
-        modeTemplateType: string;
-        modeId: string;
         sessionId: string;
     }): DynamicAction[] {
-        const { transcript, speaker, modeTemplateType, modeId, sessionId } = params;
+        const { transcript, speaker, sessionId } = params;
         const now = Date.now();
         const candidateActions: DynamicAction[] = [];
 
         // Detect triggers using regex patterns
-        const matchedTriggers = this.detector.detectTriggers({ transcript, modeTemplateType });
+        const matchedTriggers = this.detector.detectTriggers({ transcript });
 
         for (const { trigger, match, index } of matchedTriggers) {
             // Build evidence ref from transcript
@@ -46,8 +44,6 @@ export class DynamicActionEngine {
             const action: DynamicAction = {
                 id: `action_${crypto.randomUUID()}`,
                 sessionId,
-                modeId,
-                modeTemplateType,
                 type: trigger.type,
                 label: trigger.label,
                 description: `Triggered by: "${match}"`,

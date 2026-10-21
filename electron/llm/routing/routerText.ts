@@ -21,16 +21,24 @@
 // fixed shape.
 
 export interface RouterTextInput {
-  mode: string;
   channel: string;
   turn: string;
   history?: string[];
-  modeHasReferenceFiles?: boolean;
 }
+
+/**
+ * The classifier was TRAINED on a text format that carries `[mode]` and
+ * `[files]` fields. The user-facing Modes system (and its reference files) was
+ * removed, and the app only ever ran `general` with no mode files, so those two
+ * fields are now the fixed values the live app always produced. They stay in
+ * the string because changing the format would shift the model's input
+ * distribution without retraining.
+ */
+const TRAINED_MODE_TOKEN = 'general';
+const TRAINED_FILES_TOKEN = 'no';
 
 /** Only the last two history turns, joined by a single space, as trained. */
 export function buildRouterText(input: RouterTextInput): string {
   const hist = (input.history ?? []).slice(-2).join(' ');
-  const files = input.modeHasReferenceFiles ? 'yes' : 'no';
-  return `[mode] ${input.mode} [channel] ${input.channel} [files] ${files} [history] ${hist} [turn] ${input.turn}`;
+  return `[mode] ${TRAINED_MODE_TOKEN} [channel] ${input.channel} [files] ${TRAINED_FILES_TOKEN} [history] ${hist} [turn] ${input.turn}`;
 }

@@ -1,7 +1,6 @@
 import { createHash } from 'crypto';
 import type { AnswerType } from './AnswerPlanner';
-import type { SourceKind } from './customModeExecutionContract';
-import type { SourceOwner } from './sourceOwnership';
+import type { SourceOwner, SourceKind } from './sourceOwnership';
 import type { FinalGenerationMode } from './FinalAnswerGenerationPolicy';
 
 export type ManualProfileSource = 'manual_input' | 'what_to_answer' | 'transcript' | 'system';
@@ -949,20 +948,6 @@ const formatJDFit = (
 export const isAssistantIdentityQuestion = (question: string): boolean => {
   const q = normalize(question);
   return hasAny(q, ASSISTANT_IDENTITY_PATTERNS);
-};
-
-export const isCandidateProfileQuestion = (question: string): boolean => {
-  if (isAssistantIdentityQuestion(question)) return false;
-  const q = normalize(question);
-  return hasAny(q, [
-    ...NAME_PATTERNS,
-    ...EXPERIENCE_PATTERNS,
-    ...PROJECT_PATTERNS,
-    ...SKILL_PATTERNS,
-    ...EDUCATION_PATTERNS,
-    ...ROLE_PATTERNS,
-    ...JD_FIT_PATTERNS,
-  ]);
 };
 
 export const profileFactsReady = (profile: MaybeStructured<StructuredProfileFacts>): boolean => Boolean(

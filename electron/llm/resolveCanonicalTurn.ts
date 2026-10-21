@@ -43,7 +43,6 @@ import {
   mapAnswerTypeToQuestionKind,
   DEFAULT_GROUNDING_PROFILE,
   type TurnPlan,
-  type TurnPlanInput,
   type QuestionKind,
 } from './TurnPlanner';
 import {
@@ -52,26 +51,28 @@ import {
   type TurnEvidenceKind,
   type TurnSourceAvailability,
   type TurnSourceDecision,
+  type SourceAuthorityLevel,
+  type SourceContract,
+  type SourceSwitch,
 } from './turnSourceDecision';
-import type { ModeSourceAuthority, ModeSourceContract, ModeSourceSwitch } from '../services/modeSourceContract';
 import { mintTurnId, type TurnId } from './turnIdentity';
 
 /**
  * The snapshot-safe inputs needed to derive a canonical decision. Callers own
- * parsing explicit source requests and reading persisted mode data; this
+ * parsing explicit source requests; this
  * module reads neither settings nor singleton state.
  */
 export interface CanonicalTurnInput {
   /** Complete input for the established answer-type classifier. */
   answerInput: PlanAnswerInput;
   /**
-   * Persisted source policy. Its absence deliberately preserves the legacy
-   * no-contract path: no source decision is invented by this facade.
+   * Optional source policy. Its absence (every production caller since the
+   * Modes system was removed) preserves the no-contract path: no source
+   * decision is invented by this facade.
    */
   sourceContract?: (
-    Pick<ModeSourceContract,
-      'defaultOwner' | 'sourceAuthority' | 'groundingProfile'>
-    & { readonly allowedExplicitSwitches: readonly ModeSourceSwitch[]; templateType?: string }
+    Pick<SourceContract, 'defaultOwner' | 'sourceAuthority'>
+    & { readonly allowedExplicitSwitches: readonly SourceSwitch[] }
   ) | null;
   /** Explicit source family already parsed by the caller. */
   explicitRequest?: ExplicitSourceSwitch;
@@ -103,7 +104,7 @@ export interface CanonicalTurn {
   readonly turnPlan: TurnPlan;
   /** True when `planTurn` threw and `turnPlan` below is the safe fallback default, not a real computation. */
   readonly turnPlanFailed: boolean;
-  readonly sourceAuthority: ModeSourceAuthority | null;
+  readonly sourceAuthority: SourceAuthorityLevel | null;
   readonly allowedEvidenceKinds: readonly TurnEvidenceKind[];
   readonly requiredEvidenceKinds: readonly TurnEvidenceKind[];
   /**
@@ -153,17 +154,6 @@ function deepFreeze<T>(value: T): T {
   return Object.freeze(value);
 }
 
-function toTurnPlannerSourceContract(
-  sourceContract: CanonicalTurnInput['sourceContract'],
-): TurnPlanInput['sourceContract'] {
-  if (!sourceContract) return null;
-  return {
-    sourceAuthority: sourceContract.sourceAuthority,
-    groundingProfile: sourceContract.groundingProfile,
-    templateType: sourceContract.templateType,
-  };
-}
-
 /**
  * Resolve the existing pure decision helpers exactly once from one request
  * snapshot. This intentionally does not build Context OS or custom-mode
@@ -185,7 +175,6 @@ function safeFallbackTurnPlan(question: string): TurnPlan {
     answerDirectives: {
       candidateIdentityOverride: null,
       labelGeneral: true,
-      seminarNotFoundPreamble: false,
       seedCandidateBackground: false,
     },
     sourceAuthoritySignal: null,
@@ -223,7 +212,6 @@ export function resolveCanonicalTurn(input: CanonicalTurnInput): CanonicalTurn {
       answerType: answerPlan.answerType,
       intent: input.answerInput.intentResult?.intent ?? null,
       turnSourceDecision,
-      sourceContract: toTurnPlannerSourceContract(input.sourceContract),
       availability: {
         hasReferenceFiles: input.availability.hasReferenceFiles,
         hasProfileFacts: input.availability.hasProfileFacts,

@@ -134,16 +134,6 @@ export interface SourceQuality {
 // "me" is reserved for the local user and is renameable too.
 export type SpeakerLabelMap = Record<string, string>;
 
-export interface MeetingSummaryModeMeta {
-  selectedModeId?: string;
-  selectedModeName?: string;
-  selectedTemplateType?: string;
-  detectedModeId?: string;
-  detectedModeName?: string;
-  detectedConfidence?: number;
-  summaryModeUsed?: string;
-}
-
 export interface MeetingSummaryGenerationMeta {
   strategy: SummaryStrategy;
   provider?: string;
@@ -182,7 +172,6 @@ export interface MeetingSummaryV3 {
   people?: PersonMention[];
   topics?: string[];
   sourceQuality: SourceQuality;
-  mode: MeetingSummaryModeMeta;
   generation: MeetingSummaryGenerationMeta;
   // Additive render/export helpers:
   noteBlocks?: NoteBlock[];
@@ -663,20 +652,6 @@ export function sanitizeFollowUpDraft(value: unknown): FollowUpDraft | undefined
   };
 }
 
-function sanitizeMode(value: unknown): MeetingSummaryModeMeta {
-  const raw = (value && typeof value === 'object') ? value as any : {};
-  const conf = num(raw.detectedConfidence);
-  return {
-    ...(raw.selectedModeId ? { selectedModeId: cleanString(raw.selectedModeId).slice(0, 80) } : {}),
-    ...(raw.selectedModeName ? { selectedModeName: cleanString(raw.selectedModeName).slice(0, 80) } : {}),
-    ...(raw.selectedTemplateType ? { selectedTemplateType: cleanString(raw.selectedTemplateType).slice(0, 80) } : {}),
-    ...(raw.detectedModeId ? { detectedModeId: cleanString(raw.detectedModeId).slice(0, 80) } : {}),
-    ...(raw.detectedModeName ? { detectedModeName: cleanString(raw.detectedModeName).slice(0, 80) } : {}),
-    ...(conf !== undefined ? { detectedConfidence: clamp(conf, 0, 1) } : {}),
-    ...(raw.summaryModeUsed ? { summaryModeUsed: cleanString(raw.summaryModeUsed).slice(0, 80) } : {}),
-  };
-}
-
 function sanitizeGeneration(value: unknown): MeetingSummaryGenerationMeta {
   const raw = (value && typeof value === 'object') ? value as any : {};
   const validStrategy = new Set<SummaryStrategy>(['direct', 'map_reduce', 'long_context', 'fallback']);
@@ -738,7 +713,6 @@ export function validateMeetingSummaryV3(value: unknown): ValidationResult<Meeti
       actionItemConfidence: normalizeConfidence(raw.sourceQuality?.actionItemConfidence),
       warnings: sanitizeStringArray(raw.sourceQuality?.warnings, 12),
     },
-    mode: sanitizeMode(raw.mode),
     generation: sanitizeGeneration(raw.generation),
     ...(Array.isArray(raw.noteBlocks) ? { noteBlocks: raw.noteBlocks.slice(0, 120) } : {}),
     ...(raw.recipes && typeof raw.recipes === 'object'
@@ -802,7 +776,6 @@ export function normalizeLegacySummary(detailed: any): MeetingSummaryV3 | null {
     sections: legacySections,
     ...(sanitizeFollowUpDraft(detailed.followUpDraft) ? { followUpDraft: sanitizeFollowUpDraft(detailed.followUpDraft) } : {}),
     sourceQuality: { transcriptCoverage: 0, speakerQuality: 'mixed', actionItemConfidence: 'low', warnings: ['Rendered from a legacy summary format.'] },
-    mode: {},
     generation: { strategy: 'fallback', startedAt: new Date(0).toISOString(), warnings: ['legacy'] },
   };
   return v3;

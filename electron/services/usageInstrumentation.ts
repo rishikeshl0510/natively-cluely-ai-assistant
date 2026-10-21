@@ -18,14 +18,11 @@
  * nobody can honestly write from this data.
  *
  * ─────────────────────────────────────────────────────────────────────────────
- * WHY THE MODE MAP IS EXPLICIT AND CONSERVATIVE
+ * FEATURE NAMES
  *
- * §31 forbids inventing feature semantics the data cannot support. A user can
- * rename a mode to anything, and custom modes have no fixed meaning at all, so
- * only the BUILT-IN template ids are mapped to named features. Everything else
- * reports the honest, unspecific `mode_execution`. Reporting a custom mode named
- * "Technical Interview" as a technical_interview execution would be a guess
- * printed as a fact.
+ * With Modes removed every answer execution reports the unspecific
+ * `mode_execution` feature. The id is kept because it is a server ledger
+ * contract (natively-api/lib/licenseLedger.js).
  */
 
 import { randomUUID } from 'node:crypto';
@@ -41,43 +38,6 @@ export const FEATURE = {
 } as const;
 
 export type FeatureName = typeof FEATURE[keyof typeof FEATURE];
-
-/**
- * Built-in template id → normalized feature.
- *
- * Only built-ins appear here, and only where the mapping is unambiguous. A
- * template absent from this map is not an oversight — it is a decision not to
- * assert something the data does not establish.
- */
-const BUILTIN_TEMPLATE_TO_FEATURE: Record<string, FeatureName> = {
-    'technical-interview': FEATURE.TECHNICAL_INTERVIEW,
-    'looking-for-work': FEATURE.JD_ANALYSIS,
-    'team-meet': FEATURE.MEETING_COPILOT,
-    'seminar': FEATURE.MEETING_COPILOT,
-    'call-center': FEATURE.MEETING_COPILOT,
-    'lecture': FEATURE.MEETING_COPILOT,
-};
-
-/**
- * Resolve a normalized feature from the active mode.
- *
- * `isBuiltin` is load-bearing: a user-created mode whose templateType happens to
- * be 'technical-interview' is not a built-in Technical Interview, and treating
- * it as one would attribute a named feature to a row the user could have shaped
- * arbitrarily.
- */
-export function featureForMode(mode: { templateType?: string; is_builtin?: number | boolean; isBuiltin?: boolean } | null | undefined): FeatureName {
-    if (!mode) return FEATURE.MODE_EXECUTION;
-    // F6 (code-review 2026-08-14): the live call site passes
-    // ModesManager.getActiveMode() output, whose Mode type carries CAMELCASE
-    // `isBuiltin` (rowToMode maps `is_builtin === 1` → isBuiltin). Reading only
-    // the snake_case raw-row field meant builtin detection was ALWAYS false in
-    // production and every execution ledgered as generic mode_execution — the
-    // shipped test used raw-row fixtures, masking it. Accept both shapes.
-    const isBuiltin = mode.is_builtin === 1 || mode.is_builtin === true || mode.isBuiltin === true;
-    if (!isBuiltin) return FEATURE.MODE_EXECUTION;
-    return BUILTIN_TEMPLATE_TO_FEATURE[String(mode.templateType ?? '')] ?? FEATURE.MODE_EXECUTION;
-}
 
 /** Map a thrown error to a normalized failure category (§19). Never the message. */
 export function classifyFailure(err: unknown): { failure_origin: string; failure_code: string } {

@@ -9,9 +9,6 @@ import type { IntentResult } from './PlannerDecision';
 import { ScreenContext } from "../services/screen/ScreenContextService";
 import { PromptAssembler, escapeUserContent, INJECTION_REDACTION_MESSAGE, TRUNCATION_SUFFIX } from "../services/context/PromptAssembler";
 import { isIntelligenceFlagEnabled } from "../intelligence/intelligenceFlags";
-import { fuseContext, toPromptContextContract } from "../intelligence/ContextFusionEngine";
-import { assemblePromptV2 } from "../intelligence/PromptAssemblerV2";
-import { beginTrace, commitTrace } from "../intelligence/IntelligenceTrace";
 import { DOM_CONTEXT_MAX_CHARS } from "../config/constants";
 import { checkAnswerForCodeBugs } from "./CodeSanityCheck";
 import { formatAnswerPlanForPrompt, isCodingAnswerType } from "./AnswerPlanner";
@@ -19,79 +16,9 @@ import { resolveCodingPromptSignals, isDeicticAsk, isPromotedScreenCodingTurn } 
 import type { AnswerPlan, AnswerType } from "./AnswerPlanner";
 import { isLayerAllowed } from "./contextRoute";
 import { deriveRetrievalQuery } from "./retrievalQueryPolicy";
-import { DOCUMENT_GROUNDING_SCOPE_DENIED_MESSAGE, type ProviderDataScope } from "./ProviderRouter";
-import type { ActiveModeDocumentGroundingInfo } from "../services/ModesManager";
-import type { ModeRetrievalOptions } from "../services/ModeContextRetriever";
+import type { ProviderDataScope } from "./ProviderRouter";
 import { isCodeVerificationEnabled } from "./codeVerification/verificationEnabled";
 import type { WhatToAnswerRequestSnapshot } from "./whatToAnswerRequestSnapshot";
-
-// Wall-clock budget for the pre-stream mode-context HYBRID retrieval await.
-// The hybrid retriever embeds the live query, and the embedder's own hard
-// timeout is 30s (EmbeddingPipeline.EMBED_TIMEOUT_MS). On the live answer path
-// that 30s would sit BEFORE the first token whenever the embedding provider is
-// cold/slow/rate-limited. We cap the await here and fall through to the cheap
-// synchronous lexical retrieval on timeout, so a slow embedder can never stall
-// first-useful-token. Mirrors the bounded grounding race in IntelligenceEngine.
-const HYBRID_RETRIEVAL_BUDGET_MS = 1500;
-// Document-grounded custom modes answer STRICTLY from uploaded files, so their
-// vector retrieval is not optional — a cloud query-embed routinely exceeds 1500ms,
-// and falling to lexical-only makes the model miss facts that ARE in the docs and
-// false-refuse. Grounded answers get a larger (but still bounded) budget so their
-// hybrid retrieval completes. Env-overridable.
-const HYBRID_RETRIEVAL_BUDGET_DOC_GROUNDED_MS =
-    Number(process.env.NATIVELY_HYBRID_RETRIEVAL_DOC_GROUNDED_MS) || 6000;
-
-/**
- * Resolve `promise` or, after `ms`, resolve `fallback` instead — whichever is
- * first. Never rejects (a thrown promise resolves to `fallback`). `timedOut`
- * lets the caller distinguish a budget hit from a genuine empty result so it can
- * run the lexical fallback. Local to this module (no shared import) to keep the
- * hot path dependency-light.
- */
-async function raceWithBudget<T>(promise: Promise<T>, ms: number, fallback: T): Promise<{ value: T; timedOut: boolean }> {
-    return new Promise((resolve) => {
-        let settled = false;
-        const timer = setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            resolve({ value: fallback, timedOut: true });
-        }, ms);
-        timer.unref?.();
-        promise.then(
-            (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve({ value, timedOut: false }); } },
-            () => { if (!settled) { settled = true; clearTimeout(timer); resolve({ value: fallback, timedOut: false }); } },
-        );
-    });
-}
-
-// Dynamically imported to avoid circular dependency at module load time
-type ModesManagerType = {
-    getInstance: () => {
-        // `pinnedModeId` (audit finding #6): when supplied, read the SPECIFIC
-        // mode the answer was planned from (the request snapshot's modeId) rather
-        // than the live active mode, so a mid-request `modes:set-active` can't
-        // split one answer across two modes. Optional everywhere → omitting it
-        // (older builds / stubs) reads the active mode exactly as before.
-        getActiveModeSystemPromptSuffix: (pinnedModeId?: string) => string;
-        getActiveMode?: () => { id: string; templateType: string; customContext: string } | null;
-        getReferenceFiles?: (modeId: string) => Array<{ id: string; fileName: string; content: string }>;
-        retrieveHybridRaw?: (mode: any, files: any, options: any) => Promise<any>;
-        buildActiveModeContextBlock: () => string;
-        buildRetrievedActiveModeContextBlock: (query: string, transcript?: string, tokenBudget?: number, answerType?: AnswerType, excludeCustomContext?: boolean, pinnedModeId?: string, retrievalOptions?: ModeRetrievalOptions) => string;
-        // Phase 4: optional async hybrid retrieval (FTS + vector). Backwards
-        // compatible — older builds without this method still work via the
-        // sync lexical fallback. `answerType` (Phase 3) scopes the mode's
-        // customContext so sensitive chunks can't leak into the wrong answer.
-        buildRetrievedActiveModeContextBlockHybrid?: (query: string, transcript?: string, tokenBudget?: number, answerType?: AnswerType, excludeCustomContext?: boolean, pinnedModeId?: string, allowRerank?: boolean, retrievalOptions?: ModeRetrievalOptions) => Promise<string>;
-        // PI v3 (W2): the always-pinned "Real-time prompt". Optional for older
-        // module shapes (tests/stubs) — absence simply skips pinning.
-        getActiveModePinnedInstructions?: (answerType?: AnswerType, pinnedModeId?: string) => string;
-        getActiveModeDocumentGroundingInfo?: (pinnedModeId?: string) => ActiveModeDocumentGroundingInfo;
-        // Fix 1b (2026-07-06): OKF-augmented context block. Optional for older
-        // module shapes — absence simply skips OKF augmentation on the WTA path.
-        buildOkfAugmentedContextBlock?: (modeContextBlock: string, query: string, pinnedModeId?: string) => string;
-    };
-};
 
 // SCREEN VISION (rewritten 2026-08-18 after a live repro).
 //
@@ -133,19 +60,9 @@ export const SCREEN_DOM_INSTRUCTION = SCREEN_DIRECT_VISION_INSTRUCTION
 
 export class WhatToAnswerLLM {
     private llmHelper: LLMHelper;
-    private modesManager?: ReturnType<ModesManagerType['getInstance']>;
 
-    constructor(llmHelper: LLMHelper, modesManager?: ReturnType<ModesManagerType['getInstance']>) {
+    constructor(llmHelper: LLMHelper) {
         this.llmHelper = llmHelper;
-        this.modesManager = modesManager;
-    }
-
-    private getModesManager(): ReturnType<ModesManagerType['getInstance']> {
-        if (!this.modesManager) {
-            const { ModesManager } = require('../services/ModesManager') as { ModesManager: ModesManagerType };
-            this.modesManager = ModesManager.getInstance();
-        }
-        return this.modesManager;
     }
 
     // Deprecated non-streaming method (redirect to streaming or implement if needed)
@@ -163,9 +80,8 @@ export class WhatToAnswerLLM {
         imagePaths?: string[],
         screenContext?: ScreenContext,
         promptInstruction?: string,
-        // When set, the skill's promptBlock REPLACES the mode suffix and the
-        // mode-context retrieval step is skipped — the skill defines the entire
-        // intent and mixing custom-mode reference docs in just dilutes it.
+        // When set, the skill's promptBlock is appended to the system prompt —
+        // the skill defines the entire intent.
         activeSkill?: { id: string; name: string; promptBlock: string },
         domContext?: string,
         // Candidate's own resume facts (already XML-formatted by the
@@ -176,22 +92,8 @@ export class WhatToAnswerLLM {
         // candidate, so non-profile turns are unaffected.
         candidateProfile?: string,
         answerPlan?: AnswerPlan,
-        // PI v3 (W5): a mode-context retrieval PROMISE kicked by the caller in
-        // parallel with intent classification + profile grounding, so retrieval
-        // overlaps the other pre-stream stages instead of adding to them. The
-        // same budget race + scope/route gates below still apply; when the
-        // route forbids reference_files the prefetched result is DISCARDED, so
-        // the leak surface is identical to fetching here.
-        preFetchedModeContext?: Promise<string>,
-        // Audit finding #6: the request snapshot captured at t0 in the engine.
-        // When present, the mode TEMPLATE/INFO it carries is the single source of
-        // truth for this answer — used only as a guard so the live-singleton
-        // reads below (prompt suffix / pinned instructions / reference retrieval)
-        // can be reasoned about against ONE mode even if `modes:set-active` lands
-        // mid-request. The pinned-instructions/suffix/retrieval still come from
-        // ModesManager (they need its richer per-mode data the snapshot doesn't
-        // carry), but the snapshot is what the answer CONTRACT was planned from,
-        // so the two are now derived from the same t0 decision. Optional →
+        // The request snapshot captured at t0 in the engine (generation id,
+        // correlation ids, the V3 / Context OS prompt carriers). Optional →
         // absent for existing callers/tests (backward compatible).
         requestSnapshot?: WhatToAnswerRequestSnapshot,
         // The request-owned WTA controller. A newer WTA trigger aborts it so the
@@ -284,8 +186,8 @@ export class WhatToAnswerLLM {
                 return resolved;
             })();
 
-            // Retrieval-query provenance (HDFC leak, 2026-08-18): the mode-
-            // reference retrieval query must be USER-originated — extracted
+            // Retrieval-query provenance (HDFC leak, 2026-08-18): the evidence
+            // retrieval query must be USER-originated — extracted
             // question, then non-assistant transcript lines, then captured
             // screen text. A turn with none of these (blind press: no speech,
             // no screenshot, no page text) disallows reference retrieval
@@ -352,11 +254,9 @@ The user triggered this action with a coding problem on screen and NO new questi
 
             // ── Step 2: Truncate transcript to fit model context window ──────
             if (MEASURE) tTrunc = performance.now();
-            // Reserve tokens for: extraContext (~transient) + modeContextBlock
-            // (persistent custom prompt / reference files) + output budget.
+            // Reserve tokens for: extraContext (~transient) + output budget.
             // fitContextForCurrentModel only shrinks for cloud models; tiny-tier
             // returns unchanged so we must estimate conservatively.
-            let modeContextBlock = '';
             const initialContextOsGeneration = requestSnapshot?.contextOsGeneration as import('../intelligence/context-os').ContextOsGenerationContext | undefined;
             const governedEvidenceResolutionStarted = Boolean(
                 initialContextOsGeneration?.govern
@@ -365,27 +265,17 @@ The user triggered this action with a coding problem on screen and NO new questi
             // A multi-family coordinator may have already resolved one bounded
             // packet before this generator begins. Preserve that exact packet by
             // identity: re-running EvidenceResolver here would discard profile/JD
-            // items, create a second factual authority, and race the active mode.
-            // Legacy document-only WTA contexts arrive without a pack and retain
-            // the existing resolver path below.
-            // Review finding F3 (2026-08-12): keying on pack PRESENCE meant an
-            // UNGOVERNED refuse pack (govern:false — the layer-1 fall-through)
-            // still suppressed legacy mode-context retrieval below. govern:false
-            // must actually mean the legacy path, as layer 1's contract claims.
+            // items and create a second factual authority.
+            // Review finding F3 (2026-08-12): only a GOVERNED pack counts —
+            // govern:false must actually mean the legacy path.
             let governedEvidencePack: import('../intelligence/context-os').EvidencePack | null =
                 initialContextOsGeneration?.govern
                     ? (initialContextOsGeneration?.evidencePack ?? null) : null;
-            // Skill mode owns the system prompt — skip the (potentially expensive
-            // hybrid retrieval) mode-context block fetch entirely. A pre-resolved
-            // governed packet likewise skips legacy/raw retrieval.
             if (!activeSkill && !governedEvidencePack && !retrievalQueryDecision.allowed) {
-                // No user-originated signal on this turn — mode-reference
-                // retrieval is disallowed (see retrievalQueryPolicy.ts). The
-                // turn proceeds without a mode-context block; downstream
-                // no-question handling owns the reply. Applies to document-
-                // grounded modes too: a blind press must not dump whichever
-                // document scores best against nothing.
-                console.warn('[WhatToAnswerLLM] mode-reference retrieval skipped: no user-originated query (blind turn)');
+                // No user-originated signal on this turn (see
+                // retrievalQueryPolicy.ts); downstream no-question handling owns
+                // the reply.
+                console.warn('[WhatToAnswerLLM] evidence retrieval skipped: no user-originated query (blind turn)');
                 if (governedEvidenceResolutionStarted && initialContextOsGeneration) {
                     // Governed turn: the H1 render below requires a pack, so
                     // hand it the same empty pack the resolver-failure path
@@ -404,305 +294,9 @@ The user triggered this action with a coding problem on screen and NO new questi
                     initialContextOsGeneration.evidencePack = governedEvidencePack;
                 }
             }
-            if (!activeSkill && !governedEvidencePack && retrievalQueryDecision.allowed) {
-                try {
-                    const modesManager = this.getModesManager();
-                    // Phase 4 — prefer async hybrid retrieval (FTS + vector with
-                    // lexical fallback inside the retriever). The hybrid method
-                    // already falls back to lexical internally when embeddings
-                    // are unavailable, so we just need a single await here.
-                    // Sync lexical method remains as the second-line fallback in
-                    // case the hybrid method is missing (older module shape).
-                    // Default to ALLOW unless the user EXPLICITLY denied the
-                    // reference_files scope. When SettingsManager is merely
-                    // unavailable (transient init race / test harness), we must
-                    // NOT conflate "policy unreadable" with "user opted out" —
-                    // that would silently drop reference context for everyone.
-                    //
-                    // THIS block is the authoritative gate for an EXPLICIT denial
-                    // on the WTA path: on denial the retrieved block is built only
-                    // when a local (Ollama) provider is available, else it is
-                    // OMITTED entirely (see the else branches below) and never
-                    // enters packet.userMessage. We do NOT rely on the downstream
-                    // provider-boundary scrub here — that nulls `context`, but the
-                    // retrieved block rides in `message`, so omitting-at-source is
-                    // what actually prevents the cloud send. (The boundary remains
-                    // a second line of defence for other call paths.)
-                    const activeModeGroundingInfo = modesManager.getActiveModeDocumentGroundingInfo?.(requestSnapshot?.modeUniqueId);
-                    const documentGroundedCustomModeActive = activeModeGroundingInfo?.documentGroundedCustomModeActive === true;
-                    // Defect C (2026-08-01) prescribed the split: knowledge
-                    // suppression reads strictDocumentGroundedActive; isolation
-                    // keeps the broad flag. Manual chat was migrated
-                    // (LLMHelper:5448); this surface was not, so WTA ran the
-                    // strict doc pipeline for every template-seeded mode with
-                    // zero files — the root of the 2026-08-11 denial reports.
-                    const strictDocGroundedActive = activeModeGroundingInfo?.strictDocumentGroundedActive === true;
-                    // R1 (2026-08-12): enforcement = explicit strict contract OR a
-                    // doc-grounded mode with at least one real file. Strict-only
-                    // here dropped forced doc retrieval for template-seeded modes
-                    // the user actually uploaded documents into.
-                    const forceDocumentGrounding = strictDocGroundedActive
-                        || (documentGroundedCustomModeActive && activeModeGroundingInfo?.hasReferenceFiles === true);
-                    const retrievalOptions = forceDocumentGrounding
-                        ? { forceDocumentGrounding: true, followUpReferentHint: temporalContext?.previousResponses?.slice(-1)?.[0] }
-                        : undefined;
-                    if (activeModeGroundingInfo?.isCustom) {
-                        console.log('[WhatToAnswerLLM] Active mode grounding', {
-                            selectedModeType: activeModeGroundingInfo.isCustom ? 'custom' : 'default',
-                            customModeId: activeModeGroundingInfo.modeId,
-                            customModeName: activeModeGroundingInfo.modeName,
-                            hasCustomPrompt: activeModeGroundingInfo.hasCustomPrompt === true,
-                            hasReferenceFiles: activeModeGroundingInfo.hasReferenceFiles === true,
-                            documentGrounded: activeModeGroundingInfo.documentGrounded === true,
-                            documentGroundedCustomModeActive,
-                            modeLock: activeModeGroundingInfo.isCustom === true,
-                            modeLockReason: activeModeGroundingInfo.isCustom ? 'user_created_custom_mode' : undefined,
-                        });
-                    }
-                    let referenceFilesAllowed = true;
-                    try {
-                        const { SettingsManager } = require('../services/SettingsManager');
-                        const policy = SettingsManager.getInstance().get('providerDataScopes');
-                        referenceFilesAllowed = policy?.reference_files !== false;
-                    } catch (_scopeErr: any) {
-                        // Settings unreadable ≠ user opted out → product default (allow).
-                        referenceFilesAllowed = true;
-                        console.warn('[ScopeFallback] reference_files policy unreadable; using default-allow (explicit denial still omits-at-source below)');
-                    }
-                    // Unified context-route enforcement: forbidden always wins.
-                    if (answerPlan && !isLayerAllowed(answerPlan, 'reference_files')) {
-                        referenceFilesAllowed = false;
-                    }
-                    // R2 (2026-08-12, review finding): this override used the BROAD
-                    // flag, so a template-seeded mode silently overrode the user's
-                    // EXPLICIT providerDataScopes reference_files=false denial and
-                    // shipped file chunks to the cloud provider. The retrievalRequired
-                    // rationale only holds when the mode's contract is genuinely
-                    // strict ("answer only from the files") — everywhere else the
-                    // user's denial wins and the reference layer is simply omitted.
-                    if (strictDocGroundedActive) {
-                        if (!referenceFilesAllowed) {
-                            console.warn('[WhatToAnswerLLM] Generic/reference layer exclusion overridden: strict document-grounded mode active', {
-                                genericBypassDisabledReason: 'strict_document_grounded_mode',
-                                retrievalRequired: true,
-                            });
-                        }
-                        referenceFilesAllowed = true;
-                    }
-                    if (referenceFilesAllowed) {
-                        const _cog = requestSnapshot?.contextOsGeneration as import('../intelligence/context-os').ContextOsGenerationContext | undefined;
-                        // `!v3OwnedTurn` (T3-minimal, 2026-08-28). This is the
-                        // in-file copy of the gate at LLMHelper.ts:6656, and it
-                        // was the ONLY copy missing that term — a duplicated-
-                        // logic drift, not a design decision.
-                        //
-                        // When V3 composes the turn it has already run its own
-                        // governed retrieval and produced `v3Prompt`. Letting
-                        // the legacy Context OS pack ALSO govern splices two
-                        // governance layers into one turn: the pack resolves
-                        // against reference files only (EvidenceResolver.ts:326),
-                        // so an "introduce yourself" / "what are your AI
-                        // projects" question — answerable from the profile, and
-                        // answered correctly when typed into manual chat —
-                        // resolves `refuse_insufficient_evidence`, the block
-                        // below blanks `typedCandidateProfile`, and the canned
-                        // refusal hard-returns at :806 WITHOUT EVER CALLING THE
-                        // MODEL. V3's composed prompt, not consulted until
-                        // :1008, is discarded unread.
-                        //
-                        // Manual chat has always been protected: it passes
-                        // `{ v3Owned: true }` (ipcHandlers.ts:1473) one layer
-                        // down for exactly this reason. This is the same
-                        // protection, at the layer that actually needed it.
-                        //
-                        // The condition lives in ONE place now
-                        // (context-os/wtaGovernanceGate.ts). It was written out
-                        // three times before, and the copy that drifted is the
-                        // whole defect.
-                        const { wtaGovernanceDecision } = require('../intelligence/context-os/wtaGovernanceGate') as typeof import('../intelligence/context-os/wtaGovernanceGate');
-                        const _gate = wtaGovernanceDecision({
-                            govern: Boolean(_cog?.govern),
-                            v3PromptPresent: Boolean((requestSnapshot as any)?.v3Prompt),
-                            forceDocumentGrounding: Boolean(forceDocumentGrounding),
-                            evidencePackFlagEnabled: isIntelligenceFlagEnabled('contextOsEvidencePackEnabled'),
-                            yieldToV3FlagEnabled: isIntelligenceFlagEnabled('wtaGovernanceYieldsToV3'),
-                        });
-                        const governedWtaTurn = _gate.resolvePack;
-                        if (_gate.yieldedToV3) {
-                            console.log('[WhatToAnswerLLM] Context OS governance yielded to the V3-composed turn', {
-                                turnId: _cog?.contract?.turnId,
-                                reason: 'v3_owned_turn',
-                            });
-                        }
-                        if (governedWtaTurn) {
-                            const activeMode = modesManager.getActiveMode?.();
-                            if (!activeMode || !modesManager.getReferenceFiles || !modesManager.retrieveHybridRaw) {
-                                throw new Error('governed WTA turn missing canonical resolver dependencies');
-                            }
-                            const { EvidenceResolver } = require('../intelligence/context-os/EvidenceResolver') as typeof import('../intelligence/context-os/EvidenceResolver');
-                            const { classifyQuestion } = require('../services/knowledge/QuestionClassifier');
-                            const { queryOkfCards } = require('../services/knowledge/OkfRetriever');
-                            const { KnowledgeManager } = require('../services/knowledge/KnowledgeManager');
-                            const resolver = new EvidenceResolver({
-                                getModeSnapshot: () => activeMode,
-                                getReferenceFiles: (modeId: string) => modesManager.getReferenceFiles!(modeId),
-                                hybridRetriever: { retrieveHybrid: (mode: any, files: any, options: any) => modesManager.retrieveHybridRaw!(mode, files, options) },
-                                knowledgeManager: { getPackForFile: (fileId: string) => KnowledgeManager.getInstance().getPackForFile(fileId) },
-                                classifyQuestion,
-                                queryOkfCards,
-                            });
-                            const { allowsEvidence, isReferentOnly } = require('../intelligence/context-os') as typeof import('../intelligence/context-os');
-                            const transcriptIsEvidence = allowsEvidence(_cog!.contract, 'live_transcript');
-                            const transcriptIsReferentOnly = isReferentOnly(_cog!.contract, 'live_transcript');
-                            const resolution = await resolver.resolve({
-                                turnId: _cog!.contract.turnId,
-                                question: retrievalQueryDecision.query,
-                                sourceContract: _cog!.contract,
-                                activeMode: { modeId: activeMode.id, modeUniqueId: activeMode.id },
-                                requestedProperty: _cog!.contract.requestedProperty,
-                                transcript: transcriptIsEvidence ? cleanedTranscript : undefined,
-                                followUpReferentHint: transcriptIsReferentOnly
-                                    ? temporalContext?.previousResponses?.slice(-1)?.[0]
-                                    : undefined,
-                            });
-                            governedEvidencePack = resolution.pack;
-                            _cog!.evidencePack = resolution.pack;
-                            (_cog as any).resolutionStrategy = resolution.strategy;
-                            modeContextBlock = resolution.pack.items.map((item) => `[Section: ${item.pointer?.section || item.sourceId}]\n${item.text}`).join('\n\n');
-                        } else {
-                        // PI v3 (W5): prefer the caller's PREFETCHED retrieval
-                        // (kicked in parallel with intent classification +
-                        // grounding) — by the time we get here it has usually
-                        // already settled, so this await is ~free. Same budget
-                        // race as the inline path so a cold embedder still can't
-                        // stall first-token. Falls through to inline retrieval
-                        // when no prefetch was supplied (manual path, tests).
-                        if (preFetchedModeContext && !forceDocumentGrounding) {
-                            const { value, timedOut } = await raceWithBudget(
-                                preFetchedModeContext, HYBRID_RETRIEVAL_BUDGET_MS, '',
-                            );
-                            modeContextBlock = value;
-                            if (timedOut) {
-                                console.warn(`[WhatToAnswerLLM] prefetched mode retrieval exceeded ${HYBRID_RETRIEVAL_BUDGET_MS}ms — using lexical fallback`);
-                            }
-                        } else if (typeof modesManager.buildRetrievedActiveModeContextBlockHybrid === 'function') {
-                            // Cap the hybrid (embedding) retrieval so a cold/slow
-                            // embedder can't stall first-token for up to 30s. On
-                            // timeout we fall through to the synchronous lexical
-                            // retriever below, which needs no embedding round-trip.
-                            // pinnedModeId (#6): retrieve from the SAME mode the
-                            // answer was planned from, not a mid-request switch.
-                            // Phase 3: allowRerank on the live inline path only when
-                            // ragSpeculativeRerank is on — prewarmed + inside this same
-                            // budget race, so an overrun just falls through to lexical.
-                            let allowRerank = false;
-                            try {
-                                // eslint-disable-next-line @typescript-eslint/no-var-requires
-                                const { isRagSpeculativeRerankEnabled } = require('../intelligence/intelligenceFlags');
-                                allowRerank = isRagSpeculativeRerankEnabled();
-                            } catch { /* flag module unavailable → no rerank */ }
-                            // Pass undefined tokenBudget when doc-grounded so the
-                            // retriever auto-upgrades to DOC_GROUNDED_TOKEN_BUDGET
-                            // (3600). Explicit 1800 would bypass the != null guard.
-                            const retrievalQuery = retrievalQueryDecision.query;
-                            const { value, timedOut } = await raceWithBudget(
-                                modesManager.buildRetrievedActiveModeContextBlockHybrid(
-                                    retrievalQuery, cleanedTranscript, forceDocumentGrounding ? undefined : 1800, answerPlan?.answerType, true, requestSnapshot?.modeUniqueId, allowRerank, retrievalOptions,
-                                ),
-                                forceDocumentGrounding ? HYBRID_RETRIEVAL_BUDGET_DOC_GROUNDED_MS : HYBRID_RETRIEVAL_BUDGET_MS,
-                                '',
-                            );
-                            modeContextBlock = value;
-                            if (timedOut) {
-                                console.warn(`[WhatToAnswerLLM] hybrid retrieval exceeded ${HYBRID_RETRIEVAL_BUDGET_MS}ms — using lexical fallback`);
-                            }
-                        }
-                        if (!modeContextBlock) {
-                            // excludeCustomContext (PI v3 W2): the mode's
-                            // customContext is PINNED below — keep retrieval to
-                            // reference files only so the text never ships twice.
-                            const retrievalQuery = retrievalQueryDecision.query;
-                            modeContextBlock = modesManager.buildRetrievedActiveModeContextBlock(retrievalQuery, cleanedTranscript, forceDocumentGrounding ? undefined : 1800, answerPlan?.answerType, true, requestSnapshot?.modeUniqueId, retrievalOptions);
-                        }
-
-                        // Fix 1b (2026-07-06): augment the retrieved chunk block
-                        // with OKF Knowledge Cards + graph hints on the WTA path.
-                        // Synthesis-question types (research_questions / objectives
-                        // / main_topic / summary / conclusion / problem_statement)
-                        // return ALL cards in document order, recovering the
-                        // "dedicated Research Questions / Phases section" wins
-                        // that chunk-level cosine systematically lost.
-                        if (modeContextBlock && typeof modesManager.buildOkfAugmentedContextBlock === 'function' && forceDocumentGrounding) {
-                            const okfQuery = retrievalQueryDecision.query;
-                            modeContextBlock = modesManager.buildOkfAugmentedContextBlock(modeContextBlock, okfQuery, requestSnapshot?.modeUniqueId);
-                        }
-                        }
-                    } else if (await this.llmHelper.canUseLocalFallback(false)) {
-                        console.warn('[ScopeFallback] reference_files denied; local fallback available, routing via streamChat');
-                        const retrievalQuery = retrievalQueryDecision.query;
-                        modeContextBlock = modesManager.buildRetrievedActiveModeContextBlock(retrievalQuery, cleanedTranscript, forceDocumentGrounding ? undefined : 1800, answerPlan?.answerType, true, requestSnapshot?.modeUniqueId, retrievalOptions);
-                    } else {
-                        console.warn('[ScopeFallback] reference_files denied; Ollama unavailable, omitting from context');
-                        if (forceDocumentGrounding) {
-                            yield DOCUMENT_GROUNDING_SCOPE_DENIED_MESSAGE;
-                            return;
-                        }
-                    }
-                } catch (_err: any) {
-                    if (governedEvidenceResolutionStarted && initialContextOsGeneration) {
-                        const { emptyEvidencePack } = require('../intelligence/context-os/evidencePack') as typeof import('../intelligence/context-os/evidencePack');
-                        governedEvidencePack = emptyEvidencePack({
-                            turnId: initialContextOsGeneration.contract.turnId,
-                            sourceOwner: initialContextOsGeneration.contract.sourceOwner,
-                            requestedProperty: initialContextOsGeneration.contract.requestedProperty,
-                            answerPolicy: initialContextOsGeneration.contract.sourceOwner === 'clarify'
-                                ? 'ask_clarification'
-                                : 'refuse_insufficient_evidence',
-                        });
-                        initialContextOsGeneration.evidencePack = governedEvidencePack;
-                    }
-                    console.warn('[WhatToAnswerLLM] ModesManager unavailable:', _err?.message);
-                }
-            }
-
-            // ── PINNED MODE INSTRUCTIONS (PI v3, W2) ──────────────────────────
-            // The mode's user-authored "Real-time prompt" (customContext) must
-            // apply on EVERY answer, not only when retrieval happens to score it.
-            // Gated on the context route's custom_context layer (coding/identity
-            // answers still exclude it) and sensitivity-scoped inside
-            // getActiveModePinnedInstructions (salary/pricing notes can't leak
-            // into non-negotiation answers). Skill mode owns its prompt — skip.
-            let pinnedModeInstructions = '';
-            // RC-2 (session C, 2026-08-21): the isLayerAllowed(answerPlan,
-            // 'custom_context') pre-gate here made the user's Real-time prompt
-            // unreachable on every technical answer type — the instructions were
-            // never even FETCHED, so an output-format directive ("code in C++")
-            // could not survive to exactly the turns it was written for.
-            // getActiveModePinnedInstructions already scopes per answer type via
-            // selectCustomContextForAnswer, which is the stricter, per-chunk
-            // gate: on coding/technical types it now returns ONLY format
-            // directives and still drops factual notes and sensitive chunks.
-            // Skill mode owns its prompt — still skipped. Document-grounded
-            // custom modes bypass per-chunk scoping inside
-            // getActiveModePinnedInstructions (they return the RAW blob), so for
-            // them the legacy isLayerAllowed pre-gate is kept byte-for-byte —
-            // only the scoped path changes.
-            if (!activeSkill) {
-                try {
-                    const modesManager = this.getModesManager();
-                    const docGroundedRaw = modesManager.getActiveModeDocumentGroundingInfo?.(requestSnapshot?.modeUniqueId)?.documentGroundedCustomModeActive === true;
-                    if (!docGroundedRaw || !answerPlan || isLayerAllowed(answerPlan, 'custom_context')) {
-                        pinnedModeInstructions = modesManager.getActiveModePinnedInstructions?.(answerPlan?.answerType, requestSnapshot?.modeUniqueId) || '';
-                    }
-                } catch (_err: any) {
-                    // ModesManager unavailable — already warned above.
-                }
-            }
-
             // Resume facts (candidateProfile) are dropped when the route forbids
             // the resume layer — e.g. coding/DSA must not see resume context.
-            const documentGroundedCustomModeActiveForPrompt = answerPlan?.documentGroundedCustomModeActive === true;
-            const effectiveCandidateProfile = (documentGroundedCustomModeActiveForPrompt || (answerPlan && !isLayerAllowed(answerPlan, 'resume')))
+            const effectiveCandidateProfile = (answerPlan && !isLayerAllowed(answerPlan, 'resume'))
                 ? undefined
                 : candidateProfile;
 
@@ -750,8 +344,6 @@ The user triggered this action with a coding problem on screen and NO new questi
                 : 0;
             const assemblerBudget = 2000
                 + estimateTokens(intentContext || '')
-                + estimateTokens(modeContextBlock)
-                + estimateTokens(pinnedModeInstructions)
                 + estimateTokens(effectiveCandidateProfile || '')
                 + screenTokenEstimate
                 + domTokenEstimate
@@ -761,32 +353,17 @@ The user triggered this action with a coding problem on screen and NO new questi
                 + assemblerBudget;
             const workingTranscript = this.llmHelper.fitContextForCurrentModel(cleanedTranscript, reservedForFit);
 
-            // ── Step 3: Resolve the system prompt (base + active mode suffix) ─
+            // ── Step 3: Resolve the system prompt ─────────────────────────────
             // UNIVERSAL_WHAT_TO_ANSWER_PROMPT carries CORE_IDENTITY + EXECUTION_CONTRACT
-            // + CONTEXT_INTELLIGENCE_LAYER + SHARED_CODING_RULES. When a mode is
-            // active, layer the mode suffix on top so the custom role takes effect.
-            let modePromptSuffix = '';
-            if (!activeSkill) {
-                try {
-                    modePromptSuffix = this.getModesManager().getActiveModeSystemPromptSuffix(requestSnapshot?.modeUniqueId);
-                } catch (_err: any) {
-                    // already warned above
-                }
-            }
-
+            // + CONTEXT_INTELLIGENCE_LAYER + SHARED_CODING_RULES.
             if (MEASURE) tMode = performance.now();
 
             // Prompt System v2 (flag promptSystemV2): the composed core+mode+action
-            // prompt already carries the active mode's contract, so the legacy
-            // ## ACTIVE MODE template suffix (23–45k chars) must NOT be appended
-            // on top — that would both duplicate the mode role and reintroduce
-            // the formatting rules v2 replaces. An active SKILL block still
-            // appends (skills are orthogonal to the mode/action contracts).
-            // Flag off → legacy constants + suffix, byte-for-byte unchanged.
+            // prompt. An active SKILL block still appends (skills are orthogonal
+            // to the mode/action contracts). Flag off → legacy constants.
             const v2BasePrompt = resolveV2SystemPrompt({
                 action: 'what_to_say',
                 tier: v2TierForPromptTier(this.llmHelper.getPromptTier()),
-                customInstructions: pinnedModeInstructions || undefined,
                 ...codingSignals,
             });
             const basePrompt = v2BasePrompt
@@ -796,17 +373,14 @@ The user triggered this action with a coding problem on screen and NO new questi
 
             const finalPromptOverride = activeSkill
                 ? `${basePrompt}\n\n## ACTIVE SKILL\n${activeSkill.promptBlock}`
-                : (modePromptSuffix && !v2BasePrompt)
-                    ? `${basePrompt}\n\n## ACTIVE MODE\n${modePromptSuffix}`
-                    : basePrompt;
+                : basePrompt;
 
             const assembler = new PromptAssembler();
             // ── CONTEXT OS H1: typed EvidencePack GOVERNS the WTA factual prompt ──
-            // When a ContextOsGenerationContext is present (doc-grounded WTA +
-            // flag on), REPLACE the raw mode block with the typed pack (built from
-            // that same block — no re-retrieval) and suppress the candidate_profile
-            // factual block. One factual pipeline. Flag off / absent → legacy.
-            let typedModeContext = modeContextBlock;
+            // When a ContextOsGenerationContext is present (flag on), inject the
+            // typed pack and suppress the candidate_profile factual block. One
+            // factual pipeline. Flag off / absent → legacy.
+            let typedModeContext = '';
             let typedCandidateProfile = effectiveCandidateProfile;
             let transcriptForPrompt = workingTranscript;
             // Set when the Context OS pack governs this turn (v2 turn envelope
@@ -895,7 +469,6 @@ The user triggered this action with a coding problem on screen and NO new questi
 
             const packet = assembler.assemble({
                 transcript: transcriptForPrompt,
-                modeTemplateType: 'active',
                 screenContext,
                 domContext: processedDomContext,
                 // Prior responses are WITHHELD on a promoted blind screen turn:
@@ -903,52 +476,14 @@ The user triggered this action with a coding problem on screen and NO new questi
                 // only measured effect was pulling the model into agreeing with
                 // its own earlier answer instead of re-answering the screen
                 // (repeat-press repro 2026-08-19). Every other turn keeps them.
-                priorResponses: (!documentGroundedCustomModeActiveForPrompt
-                    && !promotedScreenCodingTurn
+                priorResponses: (!promotedScreenCodingTurn
                     && temporalContext?.hasRecentResponses) ? temporalContext.previousResponses : undefined,
                 intentContext,
-                retrievedModeContext: typedModeContext || undefined,
-                pinnedModeInstructions: pinnedModeInstructions || undefined,
+                retrievedContext: typedModeContext || undefined,
                 candidateProfile: typedCandidateProfile || undefined,
                 tokenBudget: Math.max(1000, assemblerBudget),
                 systemPrompt: finalPromptOverride,
             });
-
-            // CONTEXT FUSION + PROMPT ASSEMBLER V2 (Phase 7 wiring, SHADOW behind
-            // prompt_assembler_v2_enabled — fusion runs as part of the same V2 pipeline,
-            // gated by the one flag). The live prompt (`packet` above, from the benchmark-
-            // green V1 PromptAssembler with its XML/trust/sanitization/token-budget) is
-            // UNCHANGED — it's a `const` and is never reassigned here. When the flag is on
-            // we ALSO run the V2 pipeline over the SAME context blocks to produce the spec's
-            // CONTEXT INCLUSION REPORT (source tracing + trust tags + dropped-source reasons)
-            // and record it on a trace — proving the V2 path produces a sound, security-
-            // preserving assembly before it ever drives. ZERO effect on the real answer.
-            try {
-                if (isIntelligenceFlagEnabled('promptAssemblerV2')) {
-                    const fusionInputs = [
-                        finalPromptOverride ? { source: 'system_rules' as const, content: String(finalPromptOverride) } : null,
-                        pinnedModeInstructions ? { source: 'mode_instructions' as const, content: String(pinnedModeInstructions) } : null,
-                        effectiveCandidateProfile ? { source: 'profile_tree' as const, content: String(effectiveCandidateProfile) } : null,
-                        workingTranscript ? { source: 'live_transcript_current' as const, content: String(workingTranscript) } : null,
-                        temporalContext?.hasRecentResponses && temporalContext.previousResponses ? { source: 'conversation_history' as const, content: String(temporalContext.previousResponses) } : null,
-                        modeContextBlock ? { source: 'reference_files' as const, content: String(modeContextBlock) } : null,
-                        processedDomContext ? { source: 'browser_dom' as const, content: String(processedDomContext) } : null,
-                    ].filter(Boolean) as Array<{ source: any; content: string }>;
-                    const contract = toPromptContextContract(fuseContext(fusionInputs, { tokenBudget: Math.max(1000, assemblerBudget) }));
-                    const shadowQuery = answerPlan?.question || '';
-                    const v2 = assemblePromptV2({
-                        contract,
-                        answerContract: isCodingAnswerType(answerPlan?.answerType as AnswerType) ? 'coding_answer' : 'interview_detailed',
-                        query: shadowQuery,
-                    });
-                    const shadowTrace = beginTrace(shadowQuery);
-                    shadowTrace.setRouting({ source: 'what_to_answer', answerType: answerPlan?.answerType });
-                    for (const row of v2.inclusionReport) {
-                        shadowTrace.noteContext({ source: row.source, trustLevel: row.trust, requested: true, retrieved: row.included, included: row.included, reason: row.reason, tokenEstimate: row.tokenEstimate });
-                    }
-                    commitTrace(shadowTrace);
-                }
-            } catch { /* shadow V2 assembly is observe-only; never affects the real packet/answer */ }
 
             // [TRACE:LONGCTX] Campaign 2 forensics (temporary, R10: removed before
             // production). Dumps the COMPLETE final prompt sent to the provider —
@@ -968,8 +503,6 @@ The user triggered this action with a coding problem on screen and NO new questi
                         transcriptForPromptChars: transcriptForPrompt.length,
                         workingTranscriptChars: workingTranscript.length,
                         cleanedTranscriptChars: cleanedTranscript.length,
-                        modeContextBlockChars: modeContextBlock.length,
-                        pinnedModeInstructionsChars: pinnedModeInstructions.length,
                         candidateProfileChars: (typedCandidateProfile || '').length,
                         assemblerBudget,
                         blockCount: packet.blocks.length,
@@ -1020,11 +553,10 @@ The user triggered this action with a coding problem on screen and NO new questi
             // still yield every token as it arrives; the buffer is just appended.
             const streamedBuffer: string[] = [];
             const packetScopes: ProviderDataScope[] = [];
-            if (modeContextBlock) packetScopes.push('reference_files');
             // Candidate resume facts AND prior assistant responses both fall under
             // the 'profile_history' data scope; push once if either is present.
             const hasProfileHistory = Boolean(effectiveCandidateProfile)
-                || Boolean(!documentGroundedCustomModeActiveForPrompt && temporalContext?.hasRecentResponses && temporalContext.previousResponses.length > 0);
+                || Boolean(temporalContext?.hasRecentResponses && temporalContext.previousResponses.length > 0);
             if (hasProfileHistory) packetScopes.push('profile_history');
             // Coding/DSA answers get a small reasoning budget for correctness;
             // everything else streams with thinking off (fastest TTFT). The WTA
@@ -1057,17 +589,10 @@ The user triggered this action with a coding problem on screen and NO new questi
                     // and OCR turns have no image path, so image-only routing
                     // metadata would re-refuse after WTA already yielded.
                     hasScreenText,
-                    // Grounding-campaign3 (2026-07-23): thread the t0 mode pin so
-                    // LLMHelper._streamChatInner's always-on document-grounded
-                    // retrieval reads the SAME mode the request was planned
-                    // against. Without this, a mid-request mode switch could
-                    // leak a different mode's documents into the answer.
-                    pinnedModeId: requestSnapshot?.modeUniqueId ?? null,
                 }
                 : {
                     answerType: answerPlan?.answerType,
                     hasScreenText,
-                    pinnedModeId: requestSnapshot?.modeUniqueId ?? null,
                 };
             // CONTEXT INTELLIGENCE V3 (Phase 6) — prompt substitution, transport intact.
             //
@@ -1100,10 +625,10 @@ The user triggered this action with a coding problem on screen and NO new questi
                         : '';
                     const evidence = [
                         typedCandidateProfile?.trim() ? { kind: 'profile' as const, content: typedCandidateProfile, source: 'candidate_profile' } : null,
-                        typedModeContext?.trim() ? { kind: 'reference_file' as const, content: typedModeContext, source: 'mode_reference_material' } : null,
+                        typedModeContext?.trim() ? { kind: 'reference_file' as const, content: typedModeContext, source: 'governed_evidence' } : null,
                         screenForEnvelope.trim() ? { kind: 'screen' as const, content: screenForEnvelope, source: 'screen_ocr' } : null,
                         processedDomContext?.trim() ? { kind: 'browser_dom' as const, content: processedDomContext, source: 'browser' } : null,
-                        (!documentGroundedCustomModeActiveForPrompt && temporalContext?.hasRecentResponses && temporalContext.previousResponses?.length)
+                        (temporalContext?.hasRecentResponses && temporalContext.previousResponses?.length)
                             ? { kind: 'other' as const, content: temporalContext.previousResponses.join('\n'), source: 'prior_assistant_responses' } : null,
                     ].filter((e): e is NonNullable<typeof e> => e !== null);
                     _v2TurnUser = buildTurnContentV2({

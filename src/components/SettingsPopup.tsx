@@ -84,7 +84,7 @@ const SettingsPopup = () => {
     const [ciV3Enabled, setCiV3Enabled] = useState(false);
     useEffect(() => {
         // All decisions main-side; this only reads the flag.
-        (window.electronAPI as any)?.answerPolicyGet?.({ templateType: 'general' })
+        window.electronAPI?.answerPolicyGet?.()
             .then((st: any) => setCiV3Enabled(Boolean(st?.v3Enabled)))
             .catch(() => setCiV3Enabled(false));
     }, []);
@@ -178,7 +178,7 @@ const SettingsPopup = () => {
                 window.electronAPI?.getUndetectable?.().then((state: boolean) => setIsUndetectable(state));
             } catch { /* non-fatal */ }
             try {
-                (window.electronAPI as any)?.answerPolicyGet?.({ templateType: 'general' })
+                window.electronAPI?.answerPolicyGet?.()
                     .then((st: any) => setCiV3Enabled(Boolean(st?.v3Enabled)))
                     .catch(() => { /* keep last known */ });
             } catch { /* non-fatal */ }

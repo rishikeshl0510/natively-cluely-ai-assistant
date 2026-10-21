@@ -14,7 +14,6 @@ export {
   UNTRUSTED_CAPTURE_KINDS,
   isProfileSourceKind,
   isMemorySourceKind,
-  legacyKindsFor,
 } from './sourceKinds';
 export * from './evidencePack';
 export {
@@ -56,7 +55,6 @@ export {
   buildDocumentEvidencePackFromBlock,
   renderGoverningFactualBlock,
   type ContextOsGenerationContext,
-  type ContextOsModeSnapshot,
 } from './generationContext';
 export {
   mapAnswerTypeToAnswerShape,

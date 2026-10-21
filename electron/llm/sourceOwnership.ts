@@ -2,7 +2,7 @@
 //
 // Custom-Mode Source Disambiguation (2026-07-06).
 //
-// THE single place that answers, per turn: "given the active mode's SOURCE
+// THE single place that answers, per turn: "given the turn's SOURCE
 // AUTHORITY, which source owns the ambiguous nouns in this question, and is the
 // user's profile allowed to answer it AT ALL?"
 //
@@ -15,10 +15,11 @@
 // file.
 //
 // The resolver is intentionally GENERAL and PURE:
-//   - It reads `contract.sourceAuthority` (already resolved by the
-//     SourceArbiter from the active MODE — not from the question's wording), so
-//     the decision follows the mode's contract, not per-entity/per-thesis
-//     keyword lists.
+//   - It reads `contract.sourceAuthority` (never the question's wording), so
+//     the decision follows the contract, not per-entity/per-thesis keyword
+//     lists. Since the Modes system was removed (2026-10) no production
+//     caller supplies a contract, so live turns resolve as
+//     `ask_if_ambiguous` and defer to the AnswerPlan's profile policy.
 //   - `explicitProfileAsk` detects only the GENERIC first-person-possessive
 //     SHAPE ("my resume", "my project", "from my background") — it never looks
 //     for a specific project name. It answers "did the user claim ownership?",
@@ -29,7 +30,28 @@
 // profile-evidence gate, the phone-mirror path, and the WTA path — so every
 // answer producer shares ONE ownership decision.
 
-import type { CustomModeExecutionContract } from './customModeExecutionContract';
+import type { SourceAuthorityLevel } from './turnSourceDecision';
+
+/**
+ * Evidence/source kinds the profile-evidence and JIT layers tag items with.
+ * (Formerly customModeExecutionContract.SourceKind; that per-mode SourceArbiter
+ * was removed with the Modes system.)
+ */
+export type SourceKind =
+  | 'reference_files'
+  | 'live_transcript'
+  | 'screen_context'
+  | 'custom_context'
+  | 'profile_resume'
+  | 'profile_jd'
+  | 'projects'
+  | 'long_term_memory'
+  | 'meeting_rag'
+  | 'persona'
+  | 'prior_assistant_facts'
+  | 'prior_assistant_referent'
+  | 'system_prompt_injection'
+  | 'unknown';
 
 export type SourceOwner =
   | 'reference_files'
@@ -68,7 +90,8 @@ export interface SourceOwnershipDecision {
 
 export interface ResolveSourceOwnershipInput {
   question: string;
-  contract: Pick<CustomModeExecutionContract, 'sourceAuthority'>;
+  /** Optional source policy; absent → 'ask_if_ambiguous' (defer to the AnswerPlan). */
+  contract?: { sourceAuthority: SourceAuthorityLevel } | null;
   /** The AnswerPlan's per-answer-type profile policy (the built-in-mode fallback). */
   profileContextPolicy: ProfilePolicyLike;
   answerType: string;
@@ -112,7 +135,7 @@ export function isExplicitProfileAsk(question: string): boolean {
 /**
  * Resolve which source owns this turn and whether the profile may answer it.
  *
- * The authority comes from the MODE (contract.sourceAuthority). The question's
+ * The authority comes from the contract (contract.sourceAuthority). The question's
  * wording only affects `explicitProfileAsk`, which upgrades a forbidden-profile
  * turn from a silent block into a clarify-and-offer-to-switch response.
  */

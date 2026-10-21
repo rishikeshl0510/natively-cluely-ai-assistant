@@ -13,7 +13,9 @@
 //        - question_kind    (doc_question | profile_question | jd_question |
 //                            coding_question | general | meta)
 //        - evidence_sources_to_probe  (ordered: where to look)
-//        - grounding_profile          (per-mode: strictness)
+//        - grounding_profile          (strictness; always the default
+//                                      preferred/labeled profile now that
+//                                      the Modes system is gone)
 //        - answer_directives          (how to phrase, what to label)
 //        - source_authority_signal    (from turnSourceDecision; the planner
 //          does NOT re-derive authority — it consumes the canonical decision)
@@ -32,20 +34,12 @@
 // can opt into without changing their public shape.
 //
 // --- ANTI-THRASH LEDGER (do not re-litigate in future iterations) ---
-//   - modeSourceContract.ts:169-171 `profile_only` default for interview-prep
-//     modes is INTENTIONAL (interview-prep is profile-first by design per
-//     the file's own comment). The Campaign-3 fix is NOT to delete it; it is
-//     to make the TurnPlan route `question_kind` to evidence sources so that
-//     even under `profile_only` the JD-summary / identity questions reach
-//     their evidence. See "before" trace: C3M-003 (JD requirements) passes
-//     while C3M-002 (JD summary) fails — same authority, different routing.
 //   - turnSourceDecision.ts invariant #3 (strict-mode prison → clarify) is
 //     CORRECT for compliance-type profiles; only the global safe-refusal
 //     phrase "I could not find that in the retrieved sections" must be
 //     leashed by `groundingProfile.on_no_evidence`.
 
-import type { ModeSourceAuthority, ModeSourceContract } from '../services/modeSourceContract';
-import type { TurnSourceDecision, TurnEvidenceKind } from './turnSourceDecision';
+import type { TurnSourceDecision, TurnEvidenceKind, SourceAuthorityLevel } from './turnSourceDecision';
 
 // ── Public types ─────────────────────────────────────────────────────────────
 
@@ -57,12 +51,11 @@ export type QuestionKind =
   | 'coding_question'     // write / debug / design code
   | 'general';            // none of the above; general-knowledge answer
 
-/** Per-mode strictness profile (Campaign 3 §2.3). */
+/** Strictness profile (Campaign 3 §2.3). */
 export type EvidencePreference = 'required' | 'preferred' | 'optional';
 export type OnNoEvidence =
-  | 'answer_general_labeled'         // default for 7 built-in modes
-  | 'say_not_found_then_answer_general'  // Seminar Mode
-  | 'refuse';                       // compliance-style custom modes only
+  | 'answer_general_labeled'
+  | 'refuse';
 
 export interface GroundingProfile {
   evidencePreference: EvidencePreference;
@@ -79,18 +72,6 @@ export interface TurnPlanInput {
   intent?: string | null;
   /** From the canonical `resolveTurnSourceDecision(...)`. */
   turnSourceDecision?: TurnSourceDecision | null;
-  /** Persisted mode source contract (carries `groundingProfile`). */
-  sourceContract?: Pick<ModeSourceContract, 'sourceAuthority'> & {
-    /** Campaign-3 (2026-07-19): optional per-mode grounding profile. When
-     *  present, OVERRIDES the env-flag fallback in groundingProfileFor.
-     *  This is the durable path post iter4 schema migration. */
-    groundingProfile?: GroundingProfile;
-    /** Campaign-3 (2026-07-19): the mode's templateType. When 'seminar',
-     *  TurnPlanner emits the strictest profile (required / say_not_found...)
-     *  REGARDLESS of the env flag, so per-mode Seminar wiring lands
-     *  automatically once ModesManager populates the contract. */
-    templateType?: string;
-  } | null;
   availability: {
     hasReferenceFiles: boolean;
     hasProfileFacts: boolean;
@@ -115,40 +96,25 @@ export interface TurnPlan {
     /** Visible "General knowledge" label appended to the answer when the
      *  evidence probe returns NONE (or WEAK) and the policy allows general. */
     labelGeneral?: boolean;
-    /** Visible "Not in your reference files — from general knowledge:"
-     *  preamble used only by Seminar Mode (on_no_evidence =
-     *  say_not_found_then_answer_general). */
-    seminarNotFoundPreamble?: boolean;
     /** Seeder directive: only seed experience/background nodes when the
      *  question is about the candidate's own background OR the role —
      *  NEVER for salary/negotiation/unroutable asks. */
     seedCandidateBackground: boolean;
   };
-  sourceAuthoritySignal: ModeSourceAuthority | null;
+  sourceAuthoritySignal: SourceAuthorityLevel | null;
   reasonCode: string;
 }
 
 // ── Defaults ────────────────────────────────────────────────────────────────
 
 /**
- * Default groundingProfile for the seven built-in modes. Every existing mode
- * (general / sales / recruiting / team-meet / lecture / looking-for-work /
- * technical-interview) gets evidence_preference=preferred and
- * on_no_evidence=answer_general_labeled. NO built-in mode uses `refuse`.
- *
- * Seminar Mode (8th built-in, Campaign 3 §3 step 3) overrides this with
- * `required` / `say_not_found_then_answer_general` via the `Seminar` template.
+ * The grounding profile every turn uses: evidence_preference=preferred and
+ * on_no_evidence=answer_general_labeled (never `refuse`). The per-mode
+ * overrides (Seminar's strict profile) went with the Modes system.
  */
 export const DEFAULT_GROUNDING_PROFILE: GroundingProfile = {
   evidencePreference: 'preferred',
   onNoEvidence: 'answer_general_labeled',
-  labelStyle: 'badge',
-};
-
-/** Seminar Mode's groundingProfile (Campaign 3 §3 step 3). */
-export const SEMINAR_GROUNDING_PROFILE: GroundingProfile = {
-  evidencePreference: 'required',
-  onNoEvidence: 'say_not_found_then_answer_general',
   labelStyle: 'badge',
 };
 
@@ -354,31 +320,6 @@ function probeOrderFor(
   }
 }
 
-// ── Grounding profile resolution ────────────────────────────────────────────
-
-function groundingProfileFor(input: TurnPlanInput): GroundingProfile {
-  // Resolution order (Campaign 3 iter12, founder §2.3 + §3 step 2):
-  //   1. Explicit `sourceContract.groundingProfile` (the durable schema
-  //      field, shipped in iter4). Per-mode override — highest priority.
-  //   2. `sourceContract.templateType === 'seminar'` (per-mode signal;
-  //      Sets the strictest profile automatically without a migration).
-  //   3. NATIVELY_SEMINAR_MODE env flag (legacy / global toggle for the
-  //      Seminar strict profile, used during the migration window).
-  //   4. DEFAULT_GROUNDING_PROFILE (preferred / answer_general_labeled —
-  //      the right behavior for the 7 existing built-in modes).
-  if (input.sourceContract?.groundingProfile) {
-    return input.sourceContract.groundingProfile;
-  }
-  if (input.sourceContract?.templateType === 'seminar') {
-    return SEMINAR_GROUNDING_PROFILE;
-  }
-  const seminarEnabled =
-    typeof process !== 'undefined'
-    && process.env?.NATIVELY_SEMINAR_MODE === '1';
-  if (seminarEnabled) return SEMINAR_GROUNDING_PROFILE;
-  return DEFAULT_GROUNDING_PROFILE;
-}
-
 // ── Main planner ────────────────────────────────────────────────────────────
 
 /**
@@ -411,25 +352,13 @@ function groundingProfileFor(input: TurnPlanInput): GroundingProfile {
  *   // p.questionKind === 'general'
  *   // p.answerDirectives.seedCandidateBackground === false  ← founder §2.5
  *
- * @example
- *   // Seminar Mode (8th built-in) — strict profile, off-doc preamble
- *   const p = planTurn({
- *       question: "what does the paper say about X?",
- *       availability: { hasReferenceFiles: true, hasProfileFacts: false, hasJobDescription: false, hasLiveTranscript: true },
- *       sourceContract: { sourceAuthority: 'reference_files_primary', templateType: 'seminar' },
- *   });
- *   // p.groundingProfile.evidencePreference === 'required'
- *   // p.groundingProfile.onNoEvidence === 'say_not_found_then_answer_general'
- *
- * @see {@link DEFAULT_GROUNDING_PROFILE} — the 7 built-in modes' preset
- * @see {@link SEMINAR_GROUNDING_PROFILE} — the 8th mode (Seminar) preset
+ * @see {@link DEFAULT_GROUNDING_PROFILE} — the grounding preset every turn uses
  * @see {@link SourceBadge.computeEngineSourceLabel} — consumes the TurnPlan
  *      to render the visible source badge in the overlay
- * @see traces3/SEMINAR.md — user guide for Seminar Mode
  * @see traces3/final-report.md — campaign-final architecture + commit inventory
  *
  * @param input - The per-turn inputs (question, optional answerType/intent
- *   signal from existing routers, availability flags, optional sourceContract).
+ *   signal from existing routers, availability flags).
  * @returns A {@link TurnPlan} containing questionKind, evidenceSourcesToProbe,
  *   groundingProfile, answerDirectives, and sourceAuthoritySignal. Never null
  *   (the "never answerless" invariant).
@@ -437,12 +366,11 @@ function groundingProfileFor(input: TurnPlanInput): GroundingProfile {
 export function planTurn(input: TurnPlanInput): TurnPlan {
   const { kind, reason } = deriveQuestionKind(input);
   const probeOrder = probeOrderFor(kind, input.availability);
-  const profile = groundingProfileFor(input);
+  const profile = DEFAULT_GROUNDING_PROFILE;
 
   const answerDirectives: TurnPlan['answerDirectives'] = {
     candidateIdentityOverride: null,
     labelGeneral: profile.onNoEvidence === 'answer_general_labeled',
-    seminarNotFoundPreamble: profile.onNoEvidence === 'say_not_found_then_answer_general',
     // Seed experience/background nodes only for profile/JD questions —
     // never for salary/negotiation/unroutable asks (Campaign 3 §2.5 seeder
     // leash). This closes the C3M-style failure: an unroutable salary
@@ -451,9 +379,7 @@ export function planTurn(input: TurnPlanInput): TurnPlan {
     seedCandidateBackground: kind === 'profile_question' || kind === 'jd_question',
   };
 
-  const sourceAuthoritySignal = input.turnSourceDecision?.sourceAuthority
-    ?? input.sourceContract?.sourceAuthority
-    ?? null;
+  const sourceAuthoritySignal = input.turnSourceDecision?.sourceAuthority ?? null;
 
   return {
     question: input.question || '',

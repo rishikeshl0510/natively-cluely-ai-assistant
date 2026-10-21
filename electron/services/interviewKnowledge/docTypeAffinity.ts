@@ -39,3 +39,56 @@ export function inferDocTypeAffinity(question: string): Set<KnowledgeDocType> {
     if (RESUME_RE.test(q)) out.add('resume');
     return out;
 }
+
+/**
+ * answerType -> doc type affinity (2026-10-21). AnswerPlanner.answerType is
+ * already computed on every live/manual turn for skill-matching and the
+ * coding-contract trigger (see matchSkillByAnswerType) — this reuses that
+ * SAME value as a second, richer affinity signal here, at zero extra cost,
+ * rather than inventing a parallel classifier. AnswerPlanner's categories are
+ * strictly finer-grained than this module's own 4 regexes (e.g. it tells
+ * `jd_fact_answer` apart from `jd_summary_answer`, and `resume_jd_gap_answer`
+ * from a plain `experience_answer`), so it catches phrasing the regexes miss.
+ *
+ * No AnswerType maps to 'company' or 'interviewer' — AnswerPlanner has no
+ * category for either, so those two doc types stay covered solely by
+ * inferDocTypeAffinity's own COMPANY_RE/INTERVIEWER_RE above.
+ *
+ * Same contract as inferDocTypeAffinity: BOOSTS, never filters/excludes — a
+ * miss here degrades to normal ranking (agenticRetrieve unions this set with
+ * the regex-derived one), it never withholds a document type from search.
+ */
+export function answerTypeToDocTypeAffinity(answerType: string | null | undefined): Set<KnowledgeDocType> {
+    const out = new Set<KnowledgeDocType>();
+    switch (answerType) {
+        case 'identity_answer':
+        case 'profile_fact_answer':
+        case 'project_answer':
+        case 'skills_answer':
+        case 'skill_experience_answer':
+        case 'experience_answer':
+        case 'behavioral_interview_answer':
+        case 'project_followup_answer':
+            out.add('resume');
+            break;
+        case 'jd_summary_answer':
+        case 'jd_requirements_answer':
+        case 'jd_fact_answer':
+            out.add('role');
+            break;
+        case 'jd_fit_answer':
+        case 'gap_analysis_answer':
+        case 'resume_jd_fit_answer':
+        case 'resume_jd_gap_answer':
+        case 'resume_jd_intro_answer':
+            // Genuinely both-source answer shapes (see AnswerPlanner.ts's own
+            // comments on these) — boost resume AND role together, same as a
+            // compound question matching two regexes above.
+            out.add('resume');
+            out.add('role');
+            break;
+        default:
+            break;
+    }
+    return out;
+}

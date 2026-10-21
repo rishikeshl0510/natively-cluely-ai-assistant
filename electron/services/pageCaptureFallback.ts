@@ -59,10 +59,9 @@ export function describePageCaptureFallback(rawReason: unknown): PageCaptureFall
   if (/no-extension|extension not connected|not running/i.test(reason)) {
     return {
       kind: 'not-connected',
-      label: 'Screenshot instead — extension not connected',
+      label: 'Screenshot instead — page context unavailable',
       detail:
-        'The browser extension is not connected, so a screenshot was attached instead of page context. ' +
-        'Pair it in Settings → Sync → Browser Extension, then press the capture hotkey again.',
+        'Page context capture is not available, so a screenshot was attached instead.',
       reason,
     };
   }
@@ -134,9 +133,7 @@ export function describeDoubleCaptureFailure(
       `Neither capture worked. Page context: ${base.reason}. Screenshot: ${shot}. ` +
       (base.kind === 'needs-host-permission'
         ? 'Click the Natively extension icon on that tab and capture once to grant this site. '
-        : base.kind === 'not-connected'
-          ? 'Pair the browser extension in Settings → Sync → Browser Extension. '
-          : '') +
+        : '') +
       screenshotPermissionHint(platform),
     reason: base.reason,
   };

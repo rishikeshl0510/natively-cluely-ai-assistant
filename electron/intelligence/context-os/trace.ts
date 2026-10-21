@@ -22,7 +22,6 @@ export interface ContextOsTrace {
   turnId: string;
   surface: string;
   questionPreview: string;
-  activeModeId: string | null;
   sourceAuthority: string;
   sourceOwner: string;
   requestedProperty: string;
@@ -63,7 +62,6 @@ export function buildContextOsTrace(input: {
     turnId: contract.turnId,
     surface: contract.surface,
     questionPreview: String(input.question || '').replace(/\s+/g, ' ').trim().slice(0, 80),
-    activeModeId: contract.activeModeId,
     sourceAuthority: input.sourceAuthority,
     sourceOwner: contract.sourceOwner,
     requestedProperty: contract.requestedProperty,

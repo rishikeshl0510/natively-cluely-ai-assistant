@@ -4,8 +4,8 @@ import type { NativelyUsageResponse, NativelyPlansResponse } from '../src/types/
 import { PAGE_CAPTURE_FALLBACK_CHANNEL, PAGE_CAPTURE_STARTED_CHANNEL, type PageCaptureFallbackNotice } from './services/pageCaptureFallback';
 
 /**
- * Metadata the companion extension sends with a captured page (drives the
- * optional "Page context" chip). Mirrors DomCaptureMeta in PhoneMirrorService.
+ * Metadata delivered alongside a captured page (drives the optional "Page
+ * context" chip).
  */
 interface DomCaptureMeta {
   title?: string;
@@ -14,53 +14,6 @@ interface DomCaptureMeta {
   pageType?: string;
   firstLine?: string;
 }
-
-type DirectAssistSource = 'typed' | 'stt' | 'screenshot';
-
-interface DirectAssistRequest {
-  requestId: string;
-  source: DirectAssistSource;
-  currentRequest: string;
-  skillId?: string;
-  manualContext?: string;
-  referenceContext?: string;
-  pageContext?: { dom?: string; ocr?: string; url?: string; title?: string } | null;
-  history?: Array<{
-    role: 'user' | 'assistant'
-    content: string
-    /** Screenshots that turn was sent with, so a follow-up question can still
-     *  see them. Main re-validates each path and silently skips any the
-     *  screenshot queue has unlinked. */
-    imagePaths?: string[]
-  }>;
-  transcript?: string;
-  imagePaths?: string[];
-  requestedLanguage?: string;
-  requestedFormat?: string;
-  maxContextChars?: number;
-}
-
-interface DirectAssistError {
-  code: string;
-  message: string;
-  retryable: boolean;
-}
-
-type DirectAssistEvent =
-  | { type: 'start'; requestId: string; provider: string; model: string; trimmedFields: string[]; shortenedFields: string[] }
-  | { type: 'delta'; requestId: string; sequence: number; text: string }
-  | {
-      type: 'provider_switch';
-      requestId: string;
-      /** SNAPSHOT of the delta counter, never a slot of its own — always 0. */
-      sequence: number;
-      from: { provider: string; model: string };
-      to: { provider: string; model: string };
-      reason: string;
-    }
-  | { type: 'done'; requestId: string; sequence: number; provider: string; model: string; fullText?: string }
-  | { type: 'error'; requestId: string; sequence: number; partial: boolean; error: DirectAssistError }
-  | { type: 'cancel'; requestId: string; sequence: number };
 
 // Types for the exposed Electron API
 interface ElectronAPI {
@@ -168,6 +121,8 @@ interface ElectronAPI {
   // API Key Management
   setGeminiApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
   setGroqApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
+  /** Judge-gate key (electron/intelligence/autoAnswer/JevGate.ts), not an answer-generation provider. */
+  setJevApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
   setOpenaiApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
   setClaudeApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
   setDeepseekApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
@@ -223,6 +178,7 @@ interface ElectronAPI {
   getStoredCredentials: () => Promise<{
     hasGeminiKey: boolean;
     hasGroqKey: boolean;
+    hasJevKey: boolean;
     hasOpenaiKey: boolean;
     hasClaudeKey: boolean;
     hasDeepseekKey: boolean;
@@ -282,8 +238,6 @@ interface ElectronAPI {
   convertTrial: (choice: string) => Promise<{ ok: boolean }>;
   endTrialByok: () => Promise<{ success: boolean; error?: string }>;
   onTrialEnded: (cb: (data: { choice: string }) => void) => () => void;
-  onModesActiveCleared: (cb: () => void) => () => void;
-
   // STT Provider Management
   setSttProvider: (
     provider:
@@ -449,14 +403,6 @@ interface ElectronAPI {
     imageCount?: number;
     usedImageInput?: boolean;
   }>;
-  startDirectAssist: (
-    request: DirectAssistRequest,
-  ) => Promise<{ accepted: boolean; requestId: string; error?: DirectAssistError }>;
-  cancelDirectAssist: (
-    requestId: string,
-    source?: DirectAssistSource,
-  ) => Promise<{ success: boolean; cancelled: boolean; error?: string }>;
-  onDirectAssistEvent: (callback: (event: DirectAssistEvent) => void) => () => void;
   generateFollowUp: (
     intent: string,
     userRequest?: string,
@@ -474,12 +420,6 @@ interface ElectronAPI {
     timestamp?: number;
     final?: boolean;
   }) => Promise<{ success: boolean; error?: string }>;
-  testGetModeContext: () => Promise<{
-    success: boolean;
-    block?: string;
-    suffix?: string;
-    error?: string;
-  }>;
   resetIntelligence: () => Promise<{ success: boolean; error?: string }>;
 
   // Meeting Lifecycle
@@ -754,13 +694,10 @@ interface ElectronAPI {
   getOverlayMousePassthrough: () => Promise<boolean>;
   onOverlayMousePassthroughChanged: (callback: (enabled: boolean) => void) => () => void;
 
-  // Streaming listeners
-  streamGeminiChat: (
-    message: string,
-    imagePaths?: string[],
-    context?: string,
-    options?: { skipSystemPrompt?: boolean; ignoreKnowledgeMode?: boolean },
-  ) => Promise<void>;
+  // Streaming listeners. Manual chat's send/cancel actions (streamGeminiChat/
+  // cancelChatStream) were removed 2026-10 with the manual-chat UI; the
+  // on*-listener bindings below stay — phone-mirror chat still streams tokens
+  // over these same IPC channels (source: 'phone'/'phone-mirror').
   onGeminiStreamToken: (callback: (token: string, meta?: { streamId?: number }) => void) => () => void;
   onGeminiStreamDone: (callback: (data?: { finalText?: string; streamId?: number }) => void) => () => void;
   onGeminiStreamError: (callback: (error: string, meta?: { streamId?: number | null; source?: string }) => void) => () => void;
@@ -1021,9 +958,6 @@ interface ElectronAPI {
   setAmbientChatEnabled: (enabled: boolean) => Promise<{ success: boolean }>;
   getAutoAnswerEnabled: () => Promise<boolean>;
   setAutoAnswerEnabled: (enabled: boolean) => Promise<{ success: boolean; error?: string }>;
-  getDirectAssistEnabled: () => Promise<boolean>;
-  setDirectAssistEnabled: (enabled: boolean) => Promise<{ success: boolean; error?: string }>;
-  onDirectAssistEnabledChanged: (callback: (enabled: boolean) => void) => () => void;
   getCodeVerification: () => Promise<boolean>;
   setCodeVerification: (enabled: boolean) => Promise<{ success: boolean }>;
   getMeetingRetention: () => Promise<'forever' | '7d' | '30d' | 'never'>;
@@ -1108,63 +1042,12 @@ interface ElectronAPI {
   // Platform
   platform: NodeJS.Platform;
 
-  // Modes API
-  modesGetAll: () => Promise<
-    Array<{
-      id: string;
-      name: string;
-      templateType: string;
-      customContext: string;
-      isActive: boolean;
-      createdAt: string;
-      referenceFileCount: number;
-    }>
-  >;
-  modesGetActive: () => Promise<{
-    id: string;
-    name: string;
-    templateType: string;
-    customContext: string;
-    isActive: boolean;
-    createdAt: string;
-  } | null>;
-  modesCreate: (params: {
-    name: string;
-    templateType: string;
-  }) => Promise<{ success: boolean; mode?: any; error?: string }>;
-  modesGenerateFromBrief: (params: {
-    brief: string;
-    requiresGrounding?: boolean;
-    templateHint?: string;
-    key?: string;
-    persist?: boolean;
-  }) => Promise<{
-    success: boolean;
-    mode?: any;
-    draft?: any;
-    attempts?: number;
-    issues?: any[];
-    persisted?: boolean;
-    error?: string;
-  }>;
   /** Present only in NATIVELY_E2E=1 sessions (F-117). */
   e2eInvoke?: (channel: string, ...args: any[]) => Promise<any>;
-  modesUpdate: (
-    id: string,
-    updates: { name?: string; templateType?: string; customContext?: string; sourceContract?: any },
-  ) => Promise<{ success: boolean; error?: string }>;
-  modesGetSourceContract: (modeId: string) => Promise<any>;
-  modesBuildUserSourceContract: (input: {
-    modeId: string;
-    templateType: string;
-    switches: string[];
-    hasLiveTranscriptCapable?: boolean;
-  }) => Promise<any>;
-  /** Context Intelligence V3 — the two-option Answer policy control (§6).
-   *  All decisions (v3Enabled, offered, labels) are made main-side; the
-   *  renderer only renders what this returns. */
-  answerPolicyGet: (input: { modeId?: string; templateType?: string }) => Promise<any>;
-  answerPolicySet: (input: { modeId?: string; templateType?: string; policy?: string | null }) => Promise<{ success: boolean; error?: string }>;
+  /** Context Intelligence V3 status. The renderer reads `v3Enabled` to hide
+   *  legacy toggles; the per-mode Answer policy control went with Modes, so
+   *  `offered` is always false. */
+  answerPolicyGet: () => Promise<{ v3Enabled: boolean; offered: boolean }>;
   // Context Intelligence V3 rollout controls. Their handlers were registered in
   // ipcHandlers.ts and had NO bridge here and no caller anywhere in the repo,
   // so neither was reachable from a shipped app (`e2eInvoke`, the only generic
@@ -1180,52 +1063,12 @@ interface ElectronAPI {
     baselineOrchestrationP95Ms?: number | null;
     minTurns?: number;
   }) => Promise<{ ok: boolean; metrics?: any; abort?: any; error?: string }>;
-  modesDelete: (id: string) => Promise<{ success: boolean; error?: string }>;
-  modesSetActive: (id: string | null) => Promise<{ success: boolean; error?: string }>;
-  modesGetReferenceFiles: (
-    modeId: string,
-  ) => Promise<
-    Array<{ id: string; modeId: string; fileName: string; content: string; createdAt: string }>
-  >;
-  modesUploadReferenceFile: (
-    modeId: string,
-  ) => Promise<{ success: boolean; cancelled?: boolean; file?: any; error?: string }>;
-  modesDeleteReferenceFile: (id: string) => Promise<{ success: boolean; error?: string }>;
-  modesGetReferenceFileStatus: (
-    modeId: string,
-  ) => Promise<{ success: boolean; statuses?: Array<{ fileId: string; fileName: string; status: string; chunkCount: number }>; error?: string }>;
-  onModeFileIndexStatus: (callback: (data: { modeId: string; fileId: string; phase: 'indexing' | 'done' }) => void) => () => void;
   onKnowledgeIndexProgress: (callback: (data: { fileId: string; status: string; startedAt?: number; finishedAt?: number; error?: string }) => void) => () => void;
-  knowledgeListPacks: (modeId: string) => Promise<{ success: boolean; packs: Array<{ id: string; sourceId: string; fileName: string; cardCount: number; entityCount: number; relationCount: number; packVersion: number; updatedAt: string }>; error?: string }>;
-  knowledgeGetPack: (fileId: string) => Promise<{ success: boolean; pack: any | null; error?: string }>;
-  knowledgeRegeneratePack: (params: { fileId: string; modeId: string; fileName: string }) => Promise<{ success: boolean; status?: string; pack?: any; error?: string }>;
-  knowledgeExportPack: (fileId: string) => Promise<{ success: boolean; cancelled?: boolean; exportedFileCount?: number; destRoot?: string; error?: string }>;
   knowledgeEditCard: (params: { cardId: string; title?: string; body?: string; entities?: string[]; tags?: string[] }) => Promise<{ success: boolean; card?: any; error?: string }>;
   knowledgeApproveCard: (cardId: string) => Promise<{ success: boolean; card?: any; error?: string }>;
   knowledgeRejectCard: (cardId: string) => Promise<{ success: boolean; card?: any; error?: string }>;
   knowledgeRestoreCardVersion: (params: { cardId: string; versionId: string }) => Promise<{ success: boolean; card?: any; error?: string }>;
   knowledgeGetCardHistory: (cardId: string) => Promise<{ success: boolean; versions: any[]; error?: string }>;
-  modesGetNoteSections: (modeId: string) => Promise<
-    Array<{
-      id: string;
-      modeId: string;
-      title: string;
-      description: string;
-      sortOrder: number;
-      createdAt: string;
-    }>
-  >;
-  modesAddNoteSection: (
-    modeId: string,
-    title: string,
-    description: string,
-  ) => Promise<{ success: boolean; section?: any; error?: string }>;
-  modesUpdateNoteSection: (
-    id: string,
-    updates: { title?: string; description?: string },
-  ) => Promise<{ success: boolean; error?: string }>;
-  modesDeleteNoteSection: (id: string) => Promise<{ success: boolean; error?: string }>;
-  modesRemoveAllNoteSections: (modeId: string) => Promise<{ success: boolean; error?: string }>;
 
   // Meeting interface theme — cross-window propagation. The settings window
   // writes the new theme to localStorage and calls `setMeetingInterfaceTheme`,
@@ -1235,13 +1078,6 @@ interface ElectronAPI {
   setMeetingInterfaceTheme: (theme: string) => void;
   onMeetingInterfaceThemeChanged: (callback: (theme: string) => void) => () => void;
 
-  // Cancel the in-flight gemini-chat-stream. Renderer wires this to "drop
-  // the current answer" user actions (Escape, navigation, chat-overlay unmount).
-  // Without explicit cancel the chat IPC handler keeps streaming tokens that
-  // the renderer silently discards — wasting provider quota and feeling slow
-  // because a subsequent question's first token has to wait for the prior
-  // response to drain through the supersession check.
-  cancelChatStream: () => void;
   onDomContextReceived: (
     callback: (dom: string, meta?: DomCaptureMeta, envelope?: unknown) => void,
   ) => () => void;
@@ -1252,6 +1088,16 @@ interface ElectronAPI {
   skillsRefresh: () => Promise<unknown[]>;
   skillsOpenFolder: () => Promise<{ success: boolean; path: string; error?: string }>;
   skillsDelete: (id: string) => Promise<{ success: boolean; error?: string }>;
+  /** Setup/readiness status of mcp-server/ — NOT a live "is it connected right now" signal; see the handler's own doc. */
+  getMcpServerStatus: () => Promise<{
+    installed: boolean;
+    entryExists?: boolean;
+    depsInstalled?: boolean;
+    version?: string | null;
+    entryPath?: string;
+    reason?: string;
+    tools: Array<{ name: string; description: string }>;
+  }>;
   skillsSetEnabled: (id: string, enabled: boolean) => Promise<{ success: boolean; error?: string }>;
   skillsUpload: (
     payload: SkillUploadPayload,
@@ -1521,6 +1367,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // skill triggering is automatic — see skills:set-enabled in ipcHandlers.ts).
   skillsDelete: (id: string) => ipcRenderer.invoke('skills:delete', id),
   skillsSetEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke('skills:set-enabled', id, enabled),
+  getMcpServerStatus: () => ipcRenderer.invoke('mcp-server:get-status'),
   // Skill upload — step-3 wiring. `skillsUpload` is the general call (opts.autoInstall
   // defaults to false on the renderer side; main process uses ?? false). `skillsPreview`
   // is sugar for `autoInstall: false` — the renderer's confirm step calls `skillsUpload`
@@ -1540,10 +1387,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   phoneMirrorSetAnswersOnly: (answersOnly: boolean) =>
     ipcRenderer.invoke('phone-mirror:set-answers-only', answersOnly),
   phoneMirrorRotateToken: () => ipcRenderer.invoke('phone-mirror:rotate-token'),
-  phoneMirrorArmExtension: () => ipcRenderer.invoke('phone-mirror:arm-extension'),
-  phoneMirrorListTabs: () => ipcRenderer.invoke('phone-mirror:list-tabs'),
-  phoneMirrorCaptureTab: (tabId: number) => ipcRenderer.invoke('phone-mirror:capture-tab', tabId),
-  phoneMirrorRequestAutoContext: () => ipcRenderer.invoke('phone-mirror:request-auto-context'),
   phoneMirrorPushScreenshot: (screenshotPath?: string) =>
     ipcRenderer.invoke('phone-mirror:push-screenshot', screenshotPath),
   // Smart Browser Context v2 — auto-capture settings.
@@ -1605,6 +1448,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // API Key Management
   setGeminiApiKey: (apiKey: string) => ipcRenderer.invoke('set-gemini-api-key', apiKey),
   setGroqApiKey: (apiKey: string) => ipcRenderer.invoke('set-groq-api-key', apiKey),
+  setJevApiKey: (apiKey: string) => ipcRenderer.invoke('set-jev-api-key', apiKey),
   setOpenaiApiKey: (apiKey: string) => ipcRenderer.invoke('set-openai-api-key', apiKey),
   setClaudeApiKey: (apiKey: string) => ipcRenderer.invoke('set-claude-api-key', apiKey),
   setDeepseekApiKey: (apiKey: string) => ipcRenderer.invoke('set-deepseek-api-key', apiKey),
@@ -1922,17 +1766,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     imagePaths?: string[],
     options?: { promptInstruction?: string; domContext?: string; domContextEnvelope?: unknown },
   ) => ipcRenderer.invoke('generate-what-to-say', question, imagePaths, options),
-  startDirectAssist: (request: DirectAssistRequest) =>
-    ipcRenderer.invoke('direct-assist-stream', request),
-  cancelDirectAssist: (requestId: string, source?: DirectAssistSource) =>
-    ipcRenderer.invoke('direct-assist-cancel', requestId, source),
-  onDirectAssistEvent: (callback: (event: DirectAssistEvent) => void) => {
-    const subscription = (_: Electron.IpcRendererEvent, event: DirectAssistEvent) => callback(event);
-    ipcRenderer.on('direct-assist-event', subscription);
-    return () => {
-      ipcRenderer.removeListener('direct-assist-event', subscription);
-    };
-  },
   generateClarify: () => ipcRenderer.invoke('generate-clarify'),
   generateCodeHint: (imagePaths?: string[], problemStatement?: string) =>
     ipcRenderer.invoke('generate-code-hint', imagePaths, problemStatement),
@@ -1951,7 +1784,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     timestamp?: number;
     final?: boolean;
   }) => ipcRenderer.invoke('test-inject-transcript', segment),
-  testGetModeContext: () => ipcRenderer.invoke('test-get-mode-context'),
   resetIntelligence: () => ipcRenderer.invoke('reset-intelligence'),
 
   // Action Button Mode (Dynamic Recap / Brainstorm toggle)
@@ -1963,15 +1795,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('action-button-mode-changed', subscription);
     return () => {
       ipcRenderer.removeListener('action-button-mode-changed', subscription);
-    };
-  },
-
-  onModeChanged: (callback: (data: { id: string | null; name: string | null; fileCount?: number; indexedCount?: number }) => void) => {
-    const subscription = (_: any, data: { id: string | null; name: string | null }) =>
-      callback(data);
-    ipcRenderer.on('mode-changed', subscription);
-    return () => {
-      ipcRenderer.removeListener('mode-changed', subscription);
     };
   },
 
@@ -2058,8 +1881,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('update-meeting-title', { id, title }),
   updateMeetingSummary: (id: string, updates: any) =>
     ipcRenderer.invoke('update-meeting-summary', { id, updates }),
-  regenerateMeetingSummary: (id: string, opts?: { templateType?: string; tone?: 'professional' | 'warm' | 'concise' | 'friendly' }) =>
-    ipcRenderer.invoke('regenerate-meeting-summary', { id, templateType: opts?.templateType, tone: opts?.tone }),
+  regenerateMeetingSummary: (id: string, opts?: { tone?: 'professional' | 'warm' | 'concise' | 'friendly' }) =>
+    ipcRenderer.invoke('regenerate-meeting-summary', { id, tone: opts?.tone }),
   regenerateMeetingFollowUp: (id: string, tone?: 'professional' | 'warm' | 'concise' | 'friendly') =>
     ipcRenderer.invoke('regenerate-meeting-followup', { id, tone }),
   updateMeetingSpeakerLabels: (id: string, labels: Record<string, string>) =>
@@ -2279,14 +2102,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.removeListener('session-reset', subscription);
     };
   },
-
-  // Streaming Chat
-  streamGeminiChat: (
-    message: string,
-    imagePaths?: string[],
-    context?: string,
-    options?: { skipSystemPrompt?: boolean; ignoreKnowledgeMode?: boolean },
-  ) => ipcRenderer.invoke('gemini-chat-stream', message, imagePaths, context, options),
 
   onGeminiStreamToken: (callback: (token: string, meta?: { streamId?: number }) => void) => {
     // meta is an optional 2nd arg carrying { streamId } (audit finding #3). Existing
@@ -2814,14 +2629,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     };
   },
 
-  onModesActiveCleared: (callback: () => void) => {
-    const subscription = () => callback();
-    ipcRenderer.on('modes-active-cleared', subscription);
-    return () => {
-      ipcRenderer.removeListener('modes-active-cleared', subscription);
-    };
-  },
-
   // Overlay Opacity (Stealth Mode)
   setOverlayOpacity: (opacity: number) => ipcRenderer.invoke('set-overlay-opacity', opacity),
   onOverlayOpacityChanged: (callback: (opacity: number) => void) => {
@@ -2846,25 +2653,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setAmbientChatEnabled: (enabled: boolean) => ipcRenderer.invoke('set-ambient-chat-enabled', enabled),
   getAutoAnswerEnabled: () => ipcRenderer.invoke('get-auto-answer-enabled'),
   setAutoAnswerEnabled: (enabled: boolean) => ipcRenderer.invoke('set-auto-answer-enabled', enabled),
-  getDirectAssistEnabled: () => ipcRenderer.invoke('get-direct-assist-enabled'),
-  setDirectAssistEnabled: (enabled: boolean) => ipcRenderer.invoke('set-direct-assist-enabled', enabled),
-  onDirectAssistEnabledChanged: (callback: (enabled: boolean) => void) => {
-    const subscription = (_: Electron.IpcRendererEvent, enabled: boolean) => callback(enabled);
-    ipcRenderer.on('direct-assist-enabled-changed', subscription);
-    return () => {
-      ipcRenderer.removeListener('direct-assist-enabled-changed', subscription);
-    };
-  },
-  getDirectAssistFallbackEnabled: () => ipcRenderer.invoke('get-direct-assist-fallback-enabled'),
-  setDirectAssistFallbackEnabled: (enabled: boolean) =>
-    ipcRenderer.invoke('set-direct-assist-fallback-enabled', enabled),
-  onDirectAssistFallbackEnabledChanged: (callback: (enabled: boolean) => void) => {
-    const subscription = (_: Electron.IpcRendererEvent, enabled: boolean) => callback(enabled);
-    ipcRenderer.on('direct-assist-fallback-enabled-changed', subscription);
-    return () => {
-      ipcRenderer.removeListener('direct-assist-fallback-enabled-changed', subscription);
-    };
-  },
   getCodeVerification: () => ipcRenderer.invoke('get-code-verification'),
   setCodeVerification: (enabled: boolean) => ipcRenderer.invoke('set-code-verification', enabled),
   getMeetingRetention: () => ipcRenderer.invoke('get-meeting-retention'),
@@ -2958,18 +2746,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Platform
   platform: process.platform,
 
-  // Modes API
-  modesGetAll: () => ipcRenderer.invoke('modes:get-all'),
-  modesGetActive: () => ipcRenderer.invoke('modes:get-active'),
-  modesCreate: (params: { name: string; templateType: string }) =>
-    ipcRenderer.invoke('modes:create', params),
-  modesGenerateFromBrief: (params: {
-    brief: string;
-    requiresGrounding?: boolean;
-    templateHint?: string;
-    key?: string;
-    persist?: boolean;
-  }) => ipcRenderer.invoke('modes:generate-from-brief', params),
   // E2E test bridge — generic invoke for the __e2e__:* handlers. GATED on the
   // same env that registers those handlers: the previous comment claimed this
   // was a "no-op surface in a shipped app", but NATIVELY_E2E gates only the
@@ -2984,23 +2760,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
           ipcRenderer.invoke(channel, ...args),
       }
     : {}),
-  modesUpdate: (
-    id: string,
-    updates: { name?: string; templateType?: string; customContext?: string; sourceContract?: any },
-  ) => ipcRenderer.invoke('modes:update', id, updates),
-  modesGetSourceContract: (modeId: string) =>
-    ipcRenderer.invoke('modes:get-source-contract', modeId),
-  modesBuildUserSourceContract: (input: {
-    modeId: string;
-    templateType: string;
-    switches: string[];
-    hasLiveTranscriptCapable?: boolean;
-  }) => ipcRenderer.invoke('modes:build-user-source-contract', input),
-  answerPolicyGet: (input: { modeId?: string; templateType?: string }) =>
-    ipcRenderer.invoke('context-intelligence:answer-policy-get', input),
-  answerPolicySet: (input: { modeId?: string; templateType?: string; policy?: string | null }) =>
-    ipcRenderer.invoke('context-intelligence:answer-policy-set', input),
-
+  answerPolicyGet: () =>
+    ipcRenderer.invoke('context-intelligence:answer-policy-get'),
   // ── V3 rollout: flag + metrics ───────────────────────────────────────────
   //
   // flag.ts documents its own fix for "the F1 pattern — a documented path with
@@ -3022,25 +2783,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     baselineOrchestrationP95Ms?: number | null;
     minTurns?: number;
   }) => ipcRenderer.invoke('context-intelligence:rollout-metrics', input ?? {}),
-  modesDelete: (id: string) => ipcRenderer.invoke('modes:delete', id),
-  modesSetActive: (id: string | null) => ipcRenderer.invoke('modes:set-active', id),
-  modesGetReferenceFiles: (modeId: string) =>
-    ipcRenderer.invoke('modes:get-reference-files', modeId),
-  modesUploadReferenceFile: (modeId: string) =>
-    ipcRenderer.invoke('modes:upload-reference-file', modeId),
-  modesDeleteReferenceFile: (id: string) => ipcRenderer.invoke('modes:delete-reference-file', id),
-  modesGetReferenceFileStatus: (modeId: string) =>
-    ipcRenderer.invoke('modes:get-reference-file-status', modeId),
-  onModeFileIndexStatus: (callback: (data: { modeId: string; fileId: string; phase: 'indexing' | 'done' }) => void) => {
-    const subscription = (_: any, data: any) => callback(data);
-    ipcRenderer.on('mode-file-index-status', subscription);
-    return () => {
-      ipcRenderer.removeListener('mode-file-index-status', subscription);
-    };
-  },
 
   // Free-tier "Interview Knowledge" (docs/specs/oss-knowledge-rag-spec.md) —
-  // deliberately separate from the modesXxx bindings above; never gated.
+  // never gated.
   knowledgeDocAddText: (params: { title: string; content: string; collectionId?: string | null; docType?: string }) =>
     ipcRenderer.invoke('knowledge-doc:add-text', params),
   knowledgeDocAddFile: (params?: { collectionId?: string | null; docType?: string }) => ipcRenderer.invoke('knowledge-doc:add-file', params),
@@ -3048,6 +2793,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   knowledgeDocList: (collectionId?: string | null) => ipcRenderer.invoke('knowledge-doc:list', collectionId),
   knowledgeDocGet: (id: string) => ipcRenderer.invoke('knowledge-doc:get', id),
   knowledgeDocDelete: (id: string) => ipcRenderer.invoke('knowledge-doc:delete', id),
+  knowledgeDocSetCollection: (id: string, collectionId: string | null) => ipcRenderer.invoke('knowledge-doc:set-collection', id, collectionId),
   knowledgeDocGetStatus: (id: string) => ipcRenderer.invoke('knowledge-doc:get-status', id),
   // Collections (companies/interviews) grouping knowledge docs — same free-tier guarantee.
   knowledgeCollectionCreate: (params: { name: string; interviewerName?: string; contextNotes?: string }) =>
@@ -3058,11 +2804,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   knowledgeCollectionDelete: (id: string) => ipcRenderer.invoke('knowledge-collection:delete', id),
   knowledgeCollectionGetActive: () => ipcRenderer.invoke('knowledge-collection:get-active'),
   knowledgeCollectionSetActive: (id: string | null) => ipcRenderer.invoke('knowledge-collection:set-active', id),
-  knowledgeListPacks: (modeId: string) => ipcRenderer.invoke('knowledge:list-packs', modeId),
-  knowledgeGetPack: (fileId: string) => ipcRenderer.invoke('knowledge:get-pack', fileId),
-  knowledgeRegeneratePack: (params: { fileId: string; modeId: string; fileName: string }) =>
-    ipcRenderer.invoke('knowledge:regenerate-pack', params),
-  knowledgeExportPack: (fileId: string) => ipcRenderer.invoke('knowledge:export-pack', fileId),
   knowledgeEditCard: (params: { cardId: string; title?: string; body?: string; entities?: string[]; tags?: string[] }) =>
     ipcRenderer.invoke('knowledge:edit-card', params),
   knowledgeApproveCard: (cardId: string) => ipcRenderer.invoke('knowledge:approve-card', cardId),
@@ -3086,15 +2827,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.removeListener('knowledge-index-progress', subscription);
     };
   },
-  modesGetNoteSections: (modeId: string) => ipcRenderer.invoke('modes:get-note-sections', modeId),
-  modesAddNoteSection: (modeId: string, title: string, description: string) =>
-    ipcRenderer.invoke('modes:add-note-section', modeId, title, description),
-  modesUpdateNoteSection: (id: string, updates: { title?: string; description?: string }) =>
-    ipcRenderer.invoke('modes:update-note-section', id, updates),
-  modesDeleteNoteSection: (id: string) => ipcRenderer.invoke('modes:delete-note-section', id),
-  modesRemoveAllNoteSections: (modeId: string) =>
-    ipcRenderer.invoke('modes:remove-all-note-sections', modeId),
-
   // Meeting interface theme — see ElectronAPI interface for rationale.
   setMeetingInterfaceTheme: (theme: string) => {
     ipcRenderer.send('interface-theme:set', theme);
@@ -3107,10 +2839,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     };
   },
 
-  // Cancel the in-flight chat stream. See ElectronAPI interface for rationale.
-  cancelChatStream: () => {
-    ipcRenderer.send('gemini-chat-stream-stop');
-  },
   onDomContextReceived: (
     callback: (dom: string, meta?: DomCaptureMeta, envelope?: unknown) => void,
   ) => {

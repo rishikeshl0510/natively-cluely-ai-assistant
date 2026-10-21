@@ -1,7 +1,7 @@
 import type { LLMHelper } from '../../LLMHelper';
 import type { TranscriptSegment } from '../../SessionTracker';
 import type { ChunkMeetingAtoms, MeetingModeSectionInput, MeetingSummaryTelemetryMeta, MeetingSummaryV3, SummaryStatus } from './types';
-import type { MeetingSummaryModeMeta, SummaryStrategy } from './MeetingSummaryV3';
+import type { SummaryStrategy } from './MeetingSummaryV3';
 import { ChunkSummaryGenerator } from './ChunkSummaryGenerator';
 import { MeetingSummaryReducer } from './MeetingSummaryReducer';
 import { MeetingSummarySchemaValidator } from './MeetingSummarySchemaValidator';
@@ -21,10 +21,7 @@ export interface AssembleSummaryResult {
 export interface AssembleSummaryParams {
   transcript: TranscriptSegment[];
   title?: string;
-  modeTemplateType?: string | null;
   modeNoteSections?: MeetingModeSectionInput[];
-  modeContextBlock?: string;
-  modeMeta?: MeetingSummaryModeMeta;
   onStatusUpdate?: (status: SummaryStatus) => void;
   // ISO timestamp the post-call processing started (for generation.startedAt).
   startedAtIso?: string;
@@ -80,9 +77,7 @@ export class MeetingContextAssembler {
       const atoms = await mapWithConcurrency(chunks, 3, chunk => this.generator.generateAtoms({
         chunk,
         totalChunks: chunks.length,
-        modeTemplateType: params.modeTemplateType,
         modeNoteSections: params.modeNoteSections,
-        modeContextBlock: params.modeContextBlock,
       }));
       const validAtoms = atoms.filter((atom): atom is ChunkMeetingAtoms => atom !== null);
       const droppedChunks = chunks.length - validAtoms.length;
@@ -99,10 +94,8 @@ export class MeetingContextAssembler {
         title: params.title,
         atoms: validAtoms,
         normalizedTranscript: normalized,
-        modeTemplateType: params.modeTemplateType,
         modeNoteSections: params.modeNoteSections,
         transcriptCoverage: normalized.totalChars > 0 ? Math.min(1, chunks.reduce((sum, chunk) => sum + chunk.charCount, 0) / normalized.totalChars) : 0,
-        mode: params.modeMeta,
         generation: {
           strategy,
           startedAt: startedAtIso,
@@ -110,7 +103,7 @@ export class MeetingContextAssembler {
           warnings: generationWarnings,
         },
       });
-      reduced.recipes = generateBuiltInRecipes(reduced, params.modeTemplateType);
+      reduced.recipes = generateBuiltInRecipes(reduced);
 
       params.onStatusUpdate?.('validating');
       const summary = this.validator.validateAndRepairSummary(reduced);
@@ -131,7 +124,6 @@ export class MeetingContextAssembler {
             actionItems: summary.actionItems,
             risks: summary.risks,
             sections: summary.sections,
-            mode: params.modeTemplateType,
           };
           // Run the bullet-summary polish and the whole-meeting overview polish in parallel.
           const briefs = validAtoms.map(a => a.brief).filter(Boolean);
@@ -152,7 +144,6 @@ export class MeetingContextAssembler {
         try {
           const draft = await new FollowUpDraftGenerator(this.llmHelper).generate({
             summary,
-            mode: params.modeTemplateType,
             tone: params.followUpTone,
           });
           summary.followUpDraft = draft;

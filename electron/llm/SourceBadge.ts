@@ -19,10 +19,7 @@ export type SourceLabel =
   | 'Mixed: Resume + Job description'
   | 'Mixed: Resume + Reference files'
   | 'Mixed: Job description + Reference files'
-  | 'General knowledge'
-  // Seminar mode (founder §2.3): off-document questions get this preamble
-  // instead of a refusal.
-  | 'Not in your reference files — from general knowledge:';
+  | 'General knowledge';
 
 export interface SourceBadgeInput {
   /** The TurnPlan produced by `planTurn` for this turn (the source-of-truth). */
@@ -38,14 +35,12 @@ export interface SourceBadgeInput {
  * Compute the source badge for an answer, per the behavior matrix:
  *
  *   profile_question + STRONG profile evidence      → 'From: Resume'
- *   profile_question + NO profile + Seminar profile → 'Not in your reference files — from general knowledge:'
  *   profile_question + NO profile + default         → 'General knowledge'
  *   jd_question      + STRONG jd evidence           → 'From: Job description'
  *   jd_question      + profile + jd evidence        → 'Mixed: Resume + Job description'
  *   doc_question     + STRONG reference evidence    → 'From: Reference files'
  *   coding_question + ANY                         → 'General knowledge'
  *   general         + ANY                         → 'General knowledge'
- *   seminar + off-doc                              → 'Not in your reference files — from general knowledge:'
  *
  * Falls back to `forceLabel` if provided (UI override).
  */
@@ -56,14 +51,12 @@ export interface SourceBadgeInput {
  * The matrix maps {question_kind × evidence_found × profile} to one of
  * 7 label strings:
  *   profile_question + STRONG profile evidence      → 'From: Resume'
- *   profile_question + NO profile + Seminar profile → 'Not in your reference files — from general knowledge:'
  *   profile_question + NO profile + default         → 'General knowledge'
  *   jd_question      + STRONG jd evidence           → 'From: Job description'
  *   jd_question      + profile + jd evidence        → 'Mixed: Resume + Job description'
  *   doc_question     + STRONG reference evidence    → 'From: Reference files'
  *   coding_question + ANY                         → 'General knowledge'
  *   general         + ANY                         → 'General knowledge'
- *   seminar + off-doc                              → 'Not in your reference files — from general knowledge:'
  *
  * Falls back to `forceLabel` if provided (UI override).
  *
@@ -75,24 +68,10 @@ export interface SourceBadgeInput {
  *   });
  *   // → 'From: Resume'
  *
- * @example
- *   // Seminar Mode, off-document question → the explicit preamble
- *   computeSourceBadge({
- *     turnPlan: {
- *       questionKind: 'general',
- *       evidenceSourcesToProbe: ['reference_files'],
- *       groundingProfile: { evidencePreference: 'required', onNoEvidence: 'say_not_found_then_answer_general', labelStyle: 'badge' },
- *       answerDirectives: { ... },
- *     },
- *     evidenceFound: false,
- *   });
- *   // → 'Not in your reference files — from general knowledge:'
- *
  * @param input - `turnPlan` (optional; null/undefined → 'General knowledge'),
  *   `evidenceFound` (default true; conservative per founder §2.6),
  *   `forceLabel` (optional UI override).
  * @returns The source label string for the overlay badge.
- * @see traces3/SEMINAR.md — the Seminar Mode user guide
  * @see {@link computeEngineSourceLabel} — the defensive wrapper consumed
  *   by the engine's primary WTA emit site
  */
@@ -102,14 +81,6 @@ export function computeSourceBadge(input: SourceBadgeInput): SourceLabel {
   if (!tp) return 'General knowledge';
 
   const evidenceFound = input.evidenceFound ?? false;
-  const seminar =
-    tp.groundingProfile?.onNoEvidence === 'say_not_found_then_answer_general';
-
-  // Seminar profile: off-doc questions get the not-in-files preamble even
-  // if the user didn't load any reference files.
-  if (seminar && !evidenceFound) {
-    return 'Not in your reference files — from general knowledge:';
-  }
 
   switch (tp.questionKind) {
     case 'profile_question':
@@ -185,8 +156,7 @@ export function renderSourceBadge(label: SourceLabel): string {
  *     turnPlan: _c3TurnPlan,
  *     evidenceFound: true,
  *   });
- *   // → 'From: Resume' | 'Mixed: Resume + Job description' | 'General knowledge' |
- *   //   'Not in your reference files — from general knowledge:' (seminar)
+ *   // → 'From: Resume' | 'Mixed: Resume + Job description' | 'General knowledge'
  *   // Always returns a valid SourceLabel; never throws.
  *
  * @example
@@ -198,7 +168,6 @@ export function renderSourceBadge(label: SourceLabel): string {
  *   safe-fallback to 'General knowledge'); `evidenceFound` (default true).
  * @returns The source label string for the overlay badge.
  * @see {@link computeSourceBadge} — the matrix implementation
- * @see traces3/SEMINAR.md — the Seminar Mode user guide
  */
 export function computeEngineSourceLabel(input: {
   turnPlan?: Partial<TurnPlan> | null;

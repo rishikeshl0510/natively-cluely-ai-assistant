@@ -1,9 +1,30 @@
 // electron/services/modes/ModeHybridRetriever.ts
-// Hybrid retrieval for mode reference files combining FTS/BM25 + vector semantic search.
-// Falls back to lexical-only if embedding provider is unavailable (graceful degradation).
-// Supports incremental index updates via file-hash tracking.
+// Hybrid retrieval over uploaded reference documents combining FTS/BM25 +
+// vector semantic search. Falls back to lexical-only if embedding provider is
+// unavailable (graceful degradation). Supports incremental index updates via
+// file-hash tracking.
+//
+// The user-facing Modes system that originally owned this retriever was
+// removed (2026-10). The retriever itself survives as generic document-RAG
+// machinery: Interview Knowledge (electron/services/interviewKnowledge/) is
+// its consumer, storing chunks in mode_reference_chunks /
+// mode_reference_index_state keyed by its own `ik_`-prefixed doc ids.
 
-import { ModeReferenceFile } from '../ModesManager';
+/** A document fed to the hybrid retriever. `modeId` is an opaque owner/scope
+ *  key kept for the chunk table's schema (Interview Knowledge passes its own
+ *  scope id); it no longer refers to a user-facing mode. */
+export interface ModeReferenceFile {
+    id: string;
+    modeId: string;
+    fileName: string;
+    content: string;
+    createdAt: string;
+    /** Real page count reported by the PDF parser. Only set for PDFs. */
+    pageCount?: number;
+    /** Number of pages from which text was actually extracted. Only set for PDFs. */
+    extractedPageCount?: number;
+}
+
 import { VectorStore, ScoredChunk } from '../../rag/VectorStore';
 import { EmbeddingPipeline } from '../../rag/EmbeddingPipeline';
 import Database from 'better-sqlite3';

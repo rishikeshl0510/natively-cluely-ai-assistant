@@ -13,22 +13,25 @@ export type RecipeType =
   | 'sales-meddic'
   | 'customer-feedback';
 
-export const BUILT_IN_RECIPES: Array<{ id: RecipeType; label: string; modes?: string[] }> = [
-  { id: 'follow-up-email', label: 'Follow-up email' },
-  { id: 'slack-update', label: 'Slack update' },
-  { id: 'project-update', label: 'Project update', modes: ['general', 'team-meet'] },
-  { id: 'crm-note', label: 'CRM note', modes: ['sales'] },
-  { id: 'investor-update', label: 'Investor update' },
-  { id: 'recruiting-scorecard', label: 'Recruiting scorecard', modes: ['recruiting'] },
-  { id: 'lecture-study-notes', label: 'Lecture study notes', modes: ['lecture'] },
-  { id: 'technical-interview-feedback', label: 'Technical interview feedback', modes: ['technical-interview'] },
-  { id: 'sales-meddic', label: 'Sales MEDDIC summary', modes: ['sales'] },
-  { id: 'customer-feedback', label: 'Customer feedback', modes: ['sales', 'general'] },
+// `autoGenerate` marks the recipes rendered into every saved summary. The others
+// are generated on demand through generateRecipe(). (These were the recipes the
+// built-in General mode auto-generated before Modes were removed.)
+export const BUILT_IN_RECIPES: Array<{ id: RecipeType; label: string; autoGenerate?: boolean }> = [
+  { id: 'follow-up-email', label: 'Follow-up email', autoGenerate: true },
+  { id: 'slack-update', label: 'Slack update', autoGenerate: true },
+  { id: 'project-update', label: 'Project update', autoGenerate: true },
+  { id: 'crm-note', label: 'CRM note' },
+  { id: 'investor-update', label: 'Investor update', autoGenerate: true },
+  { id: 'recruiting-scorecard', label: 'Recruiting scorecard' },
+  { id: 'lecture-study-notes', label: 'Lecture study notes' },
+  { id: 'technical-interview-feedback', label: 'Technical interview feedback' },
+  { id: 'sales-meddic', label: 'Sales MEDDIC summary' },
+  { id: 'customer-feedback', label: 'Customer feedback', autoGenerate: true },
 ];
 
 export function generateRecipe(summary: MeetingSummaryV3, recipe: RecipeType): string {
   switch (recipe) {
-    case 'follow-up-email': return summary.followUpDraft?.body || buildFollowUpBody(summary.decisions, summary.actionItems, summary.mode?.summaryModeUsed || summary.mode?.selectedModeId);
+    case 'follow-up-email': return summary.followUpDraft?.body || buildFollowUpBody(summary.decisions, summary.actionItems);
     case 'slack-update': return slackUpdate(summary);
     case 'project-update': return projectUpdate(summary);
     case 'crm-note': return crmNote(summary);
@@ -41,8 +44,8 @@ export function generateRecipe(summary: MeetingSummaryV3, recipe: RecipeType): s
   }
 }
 
-export function generateBuiltInRecipes(summary: MeetingSummaryV3, mode?: string | null): Record<string, string> {
-  const selected = BUILT_IN_RECIPES.filter(recipe => !recipe.modes || (mode && recipe.modes.includes(mode)) || recipe.id === 'follow-up-email' || recipe.id === 'slack-update');
+export function generateBuiltInRecipes(summary: MeetingSummaryV3): Record<string, string> {
+  const selected = BUILT_IN_RECIPES.filter(recipe => recipe.autoGenerate === true);
   const out: Record<string, string> = {};
   for (const recipe of selected) {
     const value = generateRecipe(summary, recipe.id).trim();

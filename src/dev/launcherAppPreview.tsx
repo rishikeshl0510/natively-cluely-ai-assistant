@@ -277,7 +277,6 @@ function Preview() {
                 onStartMeeting={() => {}}
                 onOpenSettings={() => {}}
                 onOpenProfile={() => {}}
-                onOpenModes={() => {}}
                 onPageChange={() => {}}
             />
         </div>

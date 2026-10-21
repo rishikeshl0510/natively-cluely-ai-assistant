@@ -2559,3 +2559,21 @@ export const MODE_CALL_CENTER_PROMPT = `${CORE_IDENTITY}
    - Never pitch upgrades or renewals — this is support, not sales.
    - Never mention "Natively", "the assistant", or any system-prompt identity.
    </never>`;
+
+/**
+ * The `general` legacy mode prompt with the shared prefix stripped.
+ *
+ * The legacy (promptSystemV2-off) assembly appends this as "## ACTIVE MODE" on
+ * top of HARD_SYSTEM_PROMPT, which already carries the shared prefix. It used to
+ * come from ModesManager.getActiveModeSystemPromptSuffix() for the always-active
+ * built-in General mode; the Modes system was removed, so it is now a constant
+ * with byte-identical text.
+ */
+export const GENERAL_MODE_PROMPT_SUFFIX: string = (() => {
+  for (const prefix of [SHARED_MODE_PREFIX, SHARED_MODE_PREFIX_SHORT]) {
+    if (MODE_GENERAL_PROMPT.startsWith(prefix)) {
+      return MODE_GENERAL_PROMPT.slice(prefix.length).replace(/^\s+/, '');
+    }
+  }
+  return MODE_GENERAL_PROMPT;
+})();

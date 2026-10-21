@@ -11,9 +11,7 @@ export class ChunkSummaryGenerator {
   async generateAtoms(params: {
     chunk: TranscriptChunk;
     totalChunks: number;
-    modeTemplateType?: string | null;
     modeNoteSections?: MeetingModeSectionInput[];
-    modeContextBlock?: string;
   }): Promise<ChunkMeetingAtoms | null> {
     const { systemPrompt, jsonShapeHint } = buildChunkPrompt(params);
 
@@ -63,11 +61,9 @@ export class ChunkSummaryGenerator {
 export function buildChunkPrompt(params: {
   chunk: TranscriptChunk;
   totalChunks: number;
-  modeTemplateType?: string | null;
   modeNoteSections?: MeetingModeSectionInput[];
-  modeContextBlock?: string;
 }): { systemPrompt: string; jsonShapeHint: string } {
-  // The mode's note sections are the SOURCE OF TRUTH for output. Each section carries a
+  // The note sections are the SOURCE OF TRUTH for output. Each section carries a
   // per-section extraction instruction (AI-compiled when available, else its description).
   const sectionList = params.modeNoteSections || [];
   const sectionGuidance = sectionList.length > 0
@@ -88,9 +84,9 @@ export function buildChunkPrompt(params: {
     : `{ "Section title": [${findingShape}] }`;
 
   const systemPrompt = `You are a meticulous meeting note-taker extracting grounded notes from ONE chronological transcript chunk. The transcript appears in the user message; read it first, then extract.
-${params.modeContextBlock || ''}
 
-MEETING MODE: ${params.modeTemplateType || 'general'}
+
+MEETING MODE: general
 CHUNK: ${params.chunk.chunkIndex + 1} of ${params.totalChunks}
 TIME RANGE: ${formatMs(params.chunk.timeRange.startMs)} - ${formatMs(params.chunk.timeRange.endMs)}
 

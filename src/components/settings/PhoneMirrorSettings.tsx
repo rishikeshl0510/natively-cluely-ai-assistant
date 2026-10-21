@@ -1,54 +1,9 @@
-import { BookOpen, Bot, Braces, Briefcase, Check, Copy, HelpCircle, Lock, Paperclip, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Wifi, Zap } from 'lucide-react';
+import { BookOpen, Bot, Braces, Briefcase, Check, Copy, HelpCircle, Lock, Paperclip, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Wifi } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useT } from '../../i18n';
 import type { BrowserContextSettings, PhoneMirrorInfo } from '../../types/electron';
 import { isMac } from '../../utils/platformUtils';
-import { BrowserExtensionIcon } from '../onboarding/BrowserExtensionIcon';
 import { useToggleInit } from './useToggleInit';
-
-const MiniPairingCountdownRing: React.FC<{ seconds: number; total: number }> = ({
-  seconds,
-  total,
-}) => {
-  const size = 24;
-  const stroke = 2.25;
-  const radius = (size - stroke) / 2;
-  const circumference = 2 * Math.PI * radius;
-  const safeTotal = total > 0 ? total : 60;
-  const remaining = Math.max(0, Math.min(safeTotal, seconds));
-  const dashOffset = circumference * (1 - remaining / safeTotal);
-
-  return (
-    <div className="relative h-6 w-6 flex-shrink-0" aria-hidden="true">
-      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="block">
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="none"
-          stroke="rgba(59, 130, 246, 0.18)"
-          strokeWidth={stroke}
-        />
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
-          fill="none"
-          stroke="rgb(96, 165, 250)"
-          strokeWidth={stroke}
-          strokeLinecap="round"
-          strokeDasharray={circumference}
-          strokeDashoffset={dashOffset}
-          transform={`rotate(-90 ${size / 2} ${size / 2})`}
-          style={{ transition: 'stroke-dashoffset 950ms cubic-bezier(0.4, 0, 0.2, 1)' }}
-        />
-      </svg>
-      <span className="absolute inset-0 grid place-items-center font-mono text-[8px] font-semibold tabular-nums text-accent-primary">
-        {remaining}
-      </span>
-    </div>
-  );
-};
 
 const EMPTY_BROWSER_CTX: BrowserContextSettings = {
   autoDetectCoding: true,
@@ -70,10 +25,8 @@ const EMPTY_INFO: PhoneMirrorInfo = {
   primaryUrl: null,
   lanUrls: [],
   token: null,
-  extToken: null,
   qrDataUrl: null,
   clients: 0,
-  extensionConnected: false,
   bindAddress: '127.0.0.1',
 };
 
@@ -126,16 +79,8 @@ export const PhoneMirrorSettings: React.FC = () => {
   const [busy, setBusy] = useState<null | 'enable' | 'disable' | 'lan' | 'rotate' | 'answersOnly'>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  // Companion browser-extension pairing: countdown (seconds left) while the 60s
-  // one-click /pair window is open after "Connect browser extension".
-  const [armCountdown, setArmCountdown] = useState(0);
-  const [armTotal, setArmTotal] = useState(60);
-  const [armError, setArmError] = useState<string | null>(null);
-  const [pairCopied, setPairCopied] = useState(false);
-  const [showManualPair, setShowManualPair] = useState(false);
   // Pairing disclosure under the Enable Phone Mirror row.
   const [showPairing, setShowPairing] = useState(false);
-  const armTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Smart Browser Context v2 — auto-capture settings.
   const [ctx, setCtx] = useState<BrowserContextSettings>(EMPTY_BROWSER_CTX);
@@ -160,10 +105,8 @@ export const PhoneMirrorSettings: React.FC = () => {
           prev.qrDataUrl === n.qrDataUrl &&
           prev.primaryUrl === n.primaryUrl &&
           prev.token === n.token &&
-          prev.extToken === n.extToken &&
           prev.running === n.running &&
-          prev.clients === n.clients &&
-          prev.extensionConnected === n.extensionConnected
+          prev.clients === n.clients
         ) {
           return prev;
         }
@@ -271,61 +214,6 @@ export const PhoneMirrorSettings: React.FC = () => {
       /* noop */
     }
   }, [info.primaryUrl]);
-
-  // Clear the countdown interval on unmount.
-  useEffect(() => {
-    return () => {
-      if (armTimerRef.current) clearInterval(armTimerRef.current);
-    };
-  }, []);
-
-  // "Connect browser extension" — arm the 60s one-click pairing window on the
-  // desktop, then run a local countdown so the user knows how long they have to
-  // click "Connect to Natively" in the extension popup.
-  const onArmExtension = useCallback(async () => {
-    setArmError(null);
-    try {
-      const result = await window.electronAPI.phoneMirrorArmExtension();
-      if (result && typeof result === 'object' && 'error' in result && result.error) {
-        setArmError(String(result.error));
-        return;
-      }
-      const seconds =
-        result && typeof result === 'object' && 'armedMs' in result
-          ? Math.round((result.armedMs as number) / 1000)
-          : 60;
-      if (armTimerRef.current) clearInterval(armTimerRef.current);
-      setArmTotal(seconds);
-      setArmCountdown(seconds);
-      armTimerRef.current = setInterval(() => {
-        setArmCountdown((prev) => {
-          if (prev <= 1) {
-            if (armTimerRef.current) clearInterval(armTimerRef.current);
-            armTimerRef.current = null;
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    } catch (e: any) {
-      setArmError(e?.message || 'Failed to arm pairing');
-    }
-  }, []);
-
-  // Manual fallback: copy the raw `port:token` pairing string for the extension's
-  // "Pair manually instead" field. Only shown after the user expands it. Uses the
-  // EXTENSION token (loopback-scoped), not the phone token — this string pairs the
-  // browser extension.
-  const onCopyPairString = useCallback(async () => {
-    if (!info.port || !info.extToken) return;
-    try {
-      await navigator.clipboard.writeText(`${info.port}:${info.extToken}`);
-      setPairCopied(true);
-      setTimeout(() => setPairCopied(false), 1200);
-    } catch (_) {
-      /* noop */
-    }
-  }, [info.port, info.extToken]);
 
   const lanWarning = info.running && info.exposeOnLan;
   const showQr = info.running && info.qrDataUrl;
@@ -541,130 +429,6 @@ export const PhoneMirrorSettings: React.FC = () => {
           />
         </div>
 
-        <div className="h-px bg-border-subtle" />
-
-        {/* Row 3 — Browser Extension (inline status + action, not a big card) */}
-        <div>
-          <div className="flex items-start gap-3">
-            <div className="rounded-lg bg-bg-main p-2 border border-border-subtle flex-shrink-0 mt-0.5">
-              <BrowserExtensionIcon color="rgb(129, 140, 248)" size={16} className="text-indigo-400" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="text-text-primary font-medium text-sm">{t('Browser Extension')}</div>
-              <div className="text-text-secondary text-xs mt-1 leading-relaxed">
-                Pair the companion extension to send the active tab to the desktop.{' '}
-                <kbd className="px-1 py-0.5 rounded bg-bg-main border border-border-subtle font-mono text-[10px]">
-                  {isMac ? '⌘' : 'Ctrl'}+Y
-                </kbd>{' '}
-                to capture manually.
-              </div>
-            </div>
-          </div>
-
-          {info.running ? (
-            <div className="mt-3 space-y-2.5">
-              {/* Primary action area — three states:
-                  1) Counting down (arm in flight) → compact waiting status.
-                  2) Already connected & not arming → quiet emerald status row +
-                     small ghost "Re-pair" link on the right.
-                  3) Idle, not connected → big blue primary CTA. */}
-              {armCountdown > 0 ? (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  aria-atomic="true"
-                  aria-label={`Waiting for extension. Pairing window: ${armCountdown} seconds remaining.`}
-                  className="flex items-center gap-2.5 rounded-lg border border-accent-border bg-accent-subtle px-3 py-2"
-                >
-                  <MiniPairingCountdownRing seconds={armCountdown} total={armTotal} />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-text-primary text-xs font-medium leading-tight">
-                      Waiting for extension
-                    </div>
-                    <div className="text-text-secondary text-[11px] mt-0.5 leading-snug">
-                      Click <span className="text-accent-primary">Connect to Natively</span> in the browser popup.
-                    </div>
-                  </div>
-                </div>
-              ) : info.extensionConnected ? (
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="flex-shrink-0 inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-500/20">
-                      <Check size={12} className="text-emerald-400" aria-hidden="true" />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-emerald-300 text-xs font-medium leading-tight">
-                        Connected
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onArmExtension}
-                    aria-label="Re-pair browser extension"
-                    className="flex-shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium text-text-secondary hover:text-text-primary hover:bg-bg-item-active/60 transition-colors"
-                  >
-                    <RefreshCw size={11} />
-                    Re-pair
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onArmExtension}
-                  aria-label="Connect browser extension"
-                  className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition-colors bg-legacy-action-bg text-legacy-action-fg hover:bg-legacy-action-hover"
-                >
-                  <Zap size={13} />
-                  Connect browser extension
-                </button>
-              )}
-
-              <details
-                className="text-[11px]"
-                open={showManualPair}
-                onToggle={(e) => setShowManualPair((e.target as HTMLDetailsElement).open)}
-              >
-                <summary className="text-text-secondary cursor-pointer hover:text-text-primary select-none">
-                  Pair manually instead
-                </summary>
-                <div className="mt-2 space-y-2">
-                  <div className="text-text-secondary leading-relaxed">
-                    In the extension popup, expand <strong>Pair manually instead</strong> and paste
-                    this pairing string:
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <code className="flex-1 min-w-0 truncate font-mono text-[11px] px-2 py-1.5 rounded-md bg-bg-item-surface border border-border-subtle text-text-primary">
-                      {info.port && info.extToken ? `${info.port}:${info.extToken}` : '—'}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={onCopyPairString}
-                      disabled={!info.port || !info.extToken}
-                      className="flex-shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-bg-item-active text-text-primary hover:bg-bg-item-active/70 disabled:opacity-50 transition-colors"
-                    >
-                      {pairCopied ? (
-                        <>
-                          <Check size={12} /> Copied
-                        </>
-                      ) : (
-                        <>
-                          <Copy size={12} /> Copy
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </details>
-
-              {armError && <div className="text-[11px] text-red-300">{armError}</div>}
-            </div>
-          ) : (
-            <div className="mt-2.5 text-text-secondary text-[11px] flex items-center gap-1.5">
-              <Lock size={11} /> Enable Phone Mirror first to pair the browser extension.
-            </div>
-          )}
-        </div>
       </div>
 
       {/* =====================================================================

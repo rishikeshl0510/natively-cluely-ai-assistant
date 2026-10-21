@@ -281,8 +281,7 @@ export interface TurnDecision {
   sessionId: string;
   meetingId?: string;
 
-  modeId: string;
-  modePolicyVersion: string;
+  policyVersion: string;
 
   rawQuestion: string;
   resolvedQuestion: string;

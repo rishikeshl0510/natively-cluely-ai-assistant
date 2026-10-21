@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useT } from '../i18n';
 import { createPortal } from 'react-dom';
-import { Search, Sparkles, FileText } from 'lucide-react';
+import { Search, FileText } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useResolvedTheme } from '../hooks/useResolvedTheme';
 
@@ -28,7 +28,6 @@ interface SearchResult {
 
 interface TopSearchPillProps {
     meetings: Meeting[];
-    onAIQuery: (query: string) => void;
     onLiteralSearch: (query: string) => void;
     onOpenMeeting: (meetingId: string) => void;
     onExpansionChange?: (isExpanded: boolean) => void;
@@ -90,7 +89,6 @@ function searchMeetings(meetings: Meeting[], query: string): SearchResult[] {
 
 const TopSearchPill: React.FC<TopSearchPillProps> = ({
     meetings,
-    onAIQuery,
     onLiteralSearch,
     onOpenMeeting,
     onExpansionChange
@@ -115,8 +113,8 @@ const TopSearchPill: React.FC<TopSearchPillProps> = ({
         return searchMeetings(meetings, query);
     }, [meetings, query, state]);
 
-    // Total selectable items: 2 (Explore section) + sessions
-    const totalItems = 2 + sessionResults.length;
+    // Total selectable items: 1 (Explore section: literal search) + sessions
+    const totalItems = 1 + sessionResults.length;
 
     // State transitions
     const open = useCallback(() => {
@@ -148,23 +146,19 @@ const TopSearchPill: React.FC<TopSearchPillProps> = ({
 
     const handleSelect = useCallback((index: number) => {
         if (index === 0) {
-            // AI Query
-            onAIQuery(query);
-            close();
-        } else if (index === 1) {
             // Literal search
             onLiteralSearch(query);
             close();
         } else {
             // Session result
-            const sessionIndex = index - 2;
+            const sessionIndex = index - 1;
             const result = sessionResults[sessionIndex];
             if (result) {
                 onOpenMeeting(result.meetingId);
                 close();
             }
         }
-    }, [query, sessionResults, onAIQuery, onLiteralSearch, onOpenMeeting, close]);
+    }, [query, sessionResults, onLiteralSearch, onOpenMeeting, close]);
 
     // Keyboard handling
     useEffect(() => {
@@ -200,8 +194,8 @@ const TopSearchPill: React.FC<TopSearchPillProps> = ({
                 } else if (e.key === 'Enter') {
                     e.preventDefault();
                     // No item hovered/arrow-selected yet (selectedIndex is -1 right
-                    // after typing) — default Enter to the AI Query option (index 0),
-                    // which is the primary action and already shows the raw query.
+                    // after typing) — default Enter to the literal-search option
+                    // (index 0), now the only primary action.
                     handleSelect(selectedIndex < 0 ? 0 : selectedIndex);
                 }
             }
@@ -332,7 +326,7 @@ const TopSearchPill: React.FC<TopSearchPillProps> = ({
                                                             Explore
                                                         </div>
 
-                                                        {/* AI Query Option */}
+                                                        {/* Literal Search Option */}
                                                         <motion.button
                                                             initial={{ opacity: 0, scale: 0.95 }}
                                                             animate={{ opacity: 1, scale: 1 }}
@@ -347,30 +341,6 @@ const TopSearchPill: React.FC<TopSearchPillProps> = ({
                                                         `}
                                                             onClick={() => handleSelect(0)}
                                                             onMouseEnter={() => setSelectedIndex(0)}
-                                                        >
-                                                            <div className="w-6 h-6 rounded-md bg-gradient-to-br from-purple-500 to-pink-500 flex items-center justify-center shrink-0">
-                                                                <Sparkles size={12} className="text-white" />
-                                                            </div>
-                                                            <span className="text-[13px] text-text-primary truncate">
-                                                                {query}
-                                                            </span>
-                                                        </motion.button>
-
-                                                        {/* Literal Search Option */}
-                                                        <motion.button
-                                                            initial={{ opacity: 0, scale: 0.95 }}
-                                                            animate={{ opacity: 1, scale: 1 }}
-                                                            transition={{ duration: 0.2 }}
-                                                            className={`
-                                                            w-full flex items-center gap-3 px-2 py-1.5 rounded-lg text-left
-                                                            transition-colors duration-100
-                                                            ${selectedIndex === 1
-                                                                    ? 'bg-bg-item-active'
-                                                                    : 'hover:bg-bg-item-hover'
-                                                                }
-                                                        `}
-                                                            onClick={() => handleSelect(1)}
-                                                            onMouseEnter={() => setSelectedIndex(1)}
                                                         >
                                                             <div className="w-6 h-6 rounded-md bg-bg-item-surface flex items-center justify-center shrink-0">
                                                                 <Search size={12} className="text-text-secondary" />
@@ -400,13 +370,13 @@ const TopSearchPill: React.FC<TopSearchPillProps> = ({
                                                                         className={`
                                                                         w-full flex items-center gap-3 px-2 py-1.5 rounded-lg text-left
                                                                         transition-colors duration-100
-                                                                        ${selectedIndex === index + 2
+                                                                        ${selectedIndex === index + 1
                                                                                 ? 'bg-bg-item-active'
                                                                                 : 'hover:bg-bg-item-hover'
                                                                             }
                                                                     `}
-                                                                        onClick={() => handleSelect(index + 2)}
-                                                                        onMouseEnter={() => setSelectedIndex(index + 2)}
+                                                                        onClick={() => handleSelect(index + 1)}
+                                                                        onMouseEnter={() => setSelectedIndex(index + 1)}
                                                                     >
                                                                         <div className="w-6 h-6 rounded-md bg-bg-item-surface flex items-center justify-center shrink-0">
                                                                             <FileText size={12} className="text-text-secondary" />

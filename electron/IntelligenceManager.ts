@@ -42,13 +42,6 @@ export class IntelligenceManager extends EventEmitter {
         this.engine = new IntelligenceEngine(llmHelper, this.session);
         this.persistence = new MeetingPersistence(this.session, llmHelper);
 
-        // Wire the LLMHelper used by the async per-section prompt compiler (Phase 16b).
-        // Fire-and-forget compilation runs when a user adds/edits a note section or custom mode.
-        try {
-            const { ModesManager } = require('./services/ModesManager');
-            ModesManager.setLlmHelperForCompiler(llmHelper);
-        } catch { /* non-fatal */ }
-
         // Forward all engine events through the facade
         this.forwardEngineEvents();
     }
@@ -230,8 +223,8 @@ export class IntelligenceManager extends EventEmitter {
      * turns a hard failure into a silent one. The feature has therefore never
      * run: no `Auto Answer prefetch fired` line appears in any captured log.
      */
-    prefetchAutoAnswer(questionId: string, text: string): void {
-        this.engine.prefetchAutoAnswer(questionId, text);
+    prefetchAutoAnswer(questionId: string, text: string, activeSkill?: { id: string; name: string; promptBlock: string }): void {
+        this.engine.prefetchAutoAnswer(questionId, text, activeSkill);
     }
     abandonSpeculative(questionId: string): void {
         this.engine.abandonSpeculative(questionId);
@@ -334,8 +327,8 @@ export class IntelligenceManager extends EventEmitter {
         return this.persistence.recoverUnprocessedMeetings();
     }
 
-    /** Regenerate V3 notes for a saved meeting (optionally with a different mode/tone). */
-    async regenerateMeetingSummary(meetingId: string, opts?: { templateType?: string; tone?: 'professional' | 'warm' | 'concise' | 'friendly' }): Promise<boolean> {
+    /** Regenerate V3 notes for a saved meeting (optionally with a different follow-up tone). */
+    async regenerateMeetingSummary(meetingId: string, opts?: { tone?: 'professional' | 'warm' | 'concise' | 'friendly' }): Promise<boolean> {
         return this.persistence.regenerateSavedMeeting(meetingId, opts);
     }
 
@@ -345,40 +338,14 @@ export class IntelligenceManager extends EventEmitter {
     }
 
     // ============================================
-    // Mode Context Management
-    // ============================================
-
-    /**
-     * Clear mode-specific transient context without resetting the full session.
-     * Called when user switches modes to prevent old mode's context (Interviewer
-     * Q's, JD context, assistant response history) from bleeding into the new mode.
-     */
-    clearSessionContext(): void {
-        this.session.clearSessionContext();
-    }
-
-    /**
-     * Supersede every in-flight live answer (2026-07-31). Called by
-     * modes:set-active: WTA supersession was generation-relative only, so a
-     * slow generation planned under mode A stayed "current" through the switch
-     * and streamed A's answer into a UI showing mode B. engine.reset() bumps
-     * currentGenerationId (breaking every active stream's guard) and aborts
-     * the WTA cancellation token.
-     */
-    supersedeLiveAnswers(): void {
-        this.engine.reset();
-    }
-
-    // ============================================
     // Phase 3 — Dynamic Actions facade
     // ============================================
 
     /**
-     * Bind dynamic-action engine to the active meeting/mode.
-     * Caller is the IPC handler that starts a meeting (with sessionId) or
-     * the modes:set-active handler that switches the active mode mid-meeting.
+     * Bind dynamic-action engine to the active meeting (called at meeting start
+     * with a fresh sessionId).
      */
-    setDynamicActionContext(params: { sessionId: string; modeId: string; modeTemplateType: string }): void {
+    setDynamicActionContext(params: { sessionId: string }): void {
         this.engine.setDynamicActionContext(params);
     }
 

@@ -208,7 +208,7 @@ export class EvidenceOrchestrator {
 
   private convertModeBlockToEvidence(block: string, contract: TurnContextContract): EvidenceItem[] {
     const cap = capabilityFor(contract, 'mode_reference_chunk');
-    const scopeId = cap?.scopeId ?? contract.activeModeId ?? 'active-mode';
+    const scopeId = cap?.scopeId ?? 'active-mode';
     const snippets = parseModeSnippets(block);
 
     if (snippets.length === 0) {
@@ -257,7 +257,7 @@ export class EvidenceOrchestrator {
     return {
       evidenceId: `${contract.turnId}:${sourceKind}:0`,
       sourceKind,
-      sourceId: cap?.scopeId ?? contract.activeModeId ?? `active-${sourceKind}`,
+      sourceId: cap?.scopeId ?? `active-${sourceKind}`,
       sourceOwner: sourceOwnerForKind(sourceKind),
       authority,
       trustLevel: cap?.trustLevel ?? 'memory_unverified',

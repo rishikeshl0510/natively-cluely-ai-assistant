@@ -154,7 +154,9 @@ const ANSWER_TYPES = [
     'unknown_answer', 'general_meeting_answer', 'project_link_answer',
 ];
 
-function buildSkillMarkdown({ name, description, instructions, answerTypes }) {
+const SKILL_FORMATS = ['bullets', 'numbered', 'steps', 'paragraph'];
+
+function buildSkillMarkdown({ name, description, instructions, answerTypes, format }) {
     // YAML frontmatter — a bare `key: value` line is enough for the app's
     // parser (parseSkillMarkdown in SkillsManager.ts); no need for a full
     // YAML library. Escaping: wrap in double quotes and escape embedded
@@ -166,7 +168,8 @@ function buildSkillMarkdown({ name, description, instructions, answerTypes }) {
         return needsQuoting(str) ? `"${str.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : str;
     };
     const answerTypesLine = answerTypes?.length ? `answerTypes: ${answerTypes.join(', ')}\n` : '';
-    return `---\nname: ${yamlValue(name)}\ndescription: ${yamlValue(description)}\n${answerTypesLine}---\n\n${String(instructions).trim()}\n`;
+    const formatLine = format ? `format: ${format}\n` : '';
+    return `---\nname: ${yamlValue(name)}\ndescription: ${yamlValue(description)}\n${answerTypesLine}${formatLine}---\n\n${String(instructions).trim()}\n`;
 }
 
 function findCollectionByName(name) {
@@ -187,21 +190,23 @@ const server = new McpServer({ name: 'natively-interview-knowledge', version: '1
 
 server.tool(
     'create_skill',
-    'Create a new Natively Skill — a Q&A answer template: when a question of a given kind comes up live (typed or spoken and auto-answered), answer it a given way. The topic is unrestricted — coding, behavioral, sales, system design, literally anything — what makes it a Skill is that trigger-plus-template shape, not the subject matter. IMPORTANT: for automatic triggering to work on TWO independent surfaces: (1) manual typed chat needs `description` to include the literal trigger wording in double quotes, e.g. \'Use when the user asks to "review this code" or "check my PR"\'; (2) the LIVE spoken auto-answer surface (the one that matters most — no time to type a prefix mid-interview) instead needs `answerTypes` set, since that surface routes purely on the question\'s classification, not keywords. Always set BOTH unless you have a specific reason not to — see docs/skills/SKILL_AUTHORING.md for the full guide and examples.',
+    'Create a new Natively Skill — a Q&A answer template: when a question of a given kind comes up live (typed or spoken and auto-answered), answer it a given way. The topic is unrestricted — coding, behavioral, sales, system design, literally anything — what makes it a Skill is that trigger-plus-template shape, not the subject matter. IMPORTANT: for automatic triggering to work on TWO independent surfaces: (1) manual typed chat needs `description` to include the literal trigger wording in double quotes, e.g. \'Use when the user asks to "review this code" or "check my PR"\'; (2) the LIVE spoken auto-answer surface (the one that matters most — no time to type a prefix mid-interview) instead needs `answerTypes` set, since that surface routes purely on the question\'s classification, not keywords. Always set BOTH unless you have a specific reason not to. '
+    + 'BIGGER THAN ROUTING (2026-10-21): `answerTypes` and the quoted trigger phrases in `description` are now ALSO the live "answerType bank" (SkillsManager.buildAnswerTypeBank(), consumed by electron/intelligence/autoAnswer/JevGate.ts\'s jevClassifyAnswerType) that a fast Jev call classifies every live question against, REPLACING AnswerPlanner.ts\'s old internal regex cascade as the primary classifier. In plain terms: creating a skill here does not just pick a template for a question Natively already recognized — it TEACHES Natively a new category of question to recognize in the first place, and the quoted phrases in `description` are literally the keywords that category gets classified by. A skill with a vague description and no quoted phrases makes its own answerTypes tag nearly unreachable, because Jev has nothing concrete to match against — the quoted phrases are not just manual-chat routing anymore, they are the classifier\'s only signal for that category. Skip `answerTypes` entirely only for a skill that should never participate in classification at all. See docs/skills/SKILL_AUTHORING.md for the full guide and examples.',
     {
         name: z.string().min(1).describe('Human-readable skill name, e.g. "Code Review Checklist"'),
-        description: z.string().min(1).describe('What KIND of question this answers AND when to trigger it. MUST include at least one double-quoted literal trigger phrase for automatic matching on the manual typed-chat surface, e.g. \'Use when the user asks to "review this code"\'.'),
+        description: z.string().min(1).describe('What KIND of question this answers AND when to trigger it. MUST include at least one double-quoted literal trigger phrase for automatic matching — these phrases now double as the Jev classifier\'s keyword signal for every tag in `answerTypes` (see the tool description), so vague wording with no concrete quoted examples weakens classification for this category, not just manual-chat matching. Prefer several short, concrete quoted phrases over one long sentence.'),
         instructions: z.string().min(1).describe('The answer template the agent follows once triggered — the concrete shape the answer should take for this question type, written as directives, e.g. "1. State the approach first. 2. Give complexity. 3. Then code."'),
-        answerTypes: z.array(z.enum(ANSWER_TYPES)).optional().describe(`REQUIRED for this skill to fire on the LIVE spoken auto-answer surface — without it, this skill only ever works on manual typed chat. One or more of AnswerPlanner.ts's AnswerType categories this skill answers, e.g. ["system_design_answer"] or ["coding_question_answer", "dsa_question_answer"]. Valid values: ${ANSWER_TYPES.join(', ')}.`),
+        answerTypes: z.array(z.enum(ANSWER_TYPES)).optional().describe(`REQUIRED for this skill to fire on the LIVE spoken auto-answer surface, AND required for this category to be classifiable at all by the live Jev answerType bank (see the tool description) — without it, this skill only ever works on manual typed chat and this question-kind stays invisible to live classification. One or more of AnswerPlanner.ts's AnswerType categories this skill answers, e.g. ["system_design_answer"] or ["coding_question_answer", "dsa_question_answer"]. Valid values: ${ANSWER_TYPES.join(', ')}.`),
+        format: z.enum(SKILL_FORMATS).optional().describe(`Optional declared answer SHAPE, so different skills visibly LOOK different when answered on the live overlay (which renders markdown) — not just differently worded. "bullets" = markdown bullet list, "numbered" = markdown numbered list, "steps" = numbered sequential actions, "paragraph" = flowing prose, no lists. Leave unset for instructions to control shape in free text instead. Valid values: ${SKILL_FORMATS.join(', ')}.`),
         overwrite: z.boolean().optional().describe('Overwrite an existing skill with the same id. Default false (refuses if one already exists).'),
     },
-    async ({ name, description, instructions, answerTypes, overwrite }) => {
+    async ({ name, description, instructions, answerTypes, format, overwrite }) => {
         const id = slugify(name);
         if (!id) return { content: [{ type: 'text', text: 'Could not derive a valid id from that name — use letters, numbers, hyphens, or underscores.' }], isError: true };
         if (BUILTIN_SKILL_IDS.has(id)) {
             return { content: [{ type: 'text', text: `"${id}" collides with a built-in skill and cannot be created or overwritten.` }], isError: true };
         }
-        const markdown = buildSkillMarkdown({ name, description, instructions, answerTypes });
+        const markdown = buildSkillMarkdown({ name, description, instructions, answerTypes, format });
         if (Buffer.byteLength(markdown, 'utf8') > MAX_SKILL_FILE_BYTES) {
             return { content: [{ type: 'text', text: `Skill content is too large (${Buffer.byteLength(markdown, 'utf8')} bytes, max ${MAX_SKILL_FILE_BYTES}).` }], isError: true };
         }
@@ -215,10 +220,12 @@ server.tool(
         const quotedPhraseCount = (description.match(/"[^"]{2,60}"/g) || []).length;
         const warnings = [];
         if (quotedPhraseCount === 0) {
-            warnings.push('description has no double-quoted trigger phrase — this skill will never fire automatically on manual typed chat. Consider revising the description or calling create_skill again with overwrite:true.');
+            warnings.push('description has no double-quoted trigger phrase — this skill will never fire automatically on manual typed chat, AND (if answerTypes is set) its category has no keyword signal for the live Jev classifier either, making it nearly unreachable there too. Consider revising the description or calling create_skill again with overwrite:true.');
         }
         if (!answerTypes?.length) {
-            warnings.push('no answerTypes set — this skill will NEVER fire on the live spoken auto-answer surface (only manual typed chat, via the quoted phrase above). Call create_skill again with overwrite:true and an answerTypes array if this skill should work during a live auto-answered turn.');
+            warnings.push('no answerTypes set — this skill will NEVER fire on the live spoken auto-answer surface (only manual typed chat, via the quoted phrase above), and this question-kind stays invisible to the live Jev answerType classifier entirely. Call create_skill again with overwrite:true and an answerTypes array if this skill should work during a live auto-answered turn.');
+        } else if (quotedPhraseCount > 0 && quotedPhraseCount < 2) {
+            warnings.push(`only ${quotedPhraseCount} quoted trigger phrase — the live Jev classifier uses these as its keyword signal for ["${answerTypes.join('", "')}"], so a single short example gives it little to match against. A few concrete phrasings of the same question-kind classify more reliably than one.`);
         }
         if (instructions.length > MAX_SKILL_INSTRUCTIONS_CHARS_FOR_PROMPT) {
             warnings.push(`instructions are ${instructions.length} chars, over the ${MAX_SKILL_INSTRUCTIONS_CHARS_FOR_PROMPT}-char live-prompt cap — only the first ${MAX_SKILL_INSTRUCTIONS_CHARS_FOR_PROMPT} chars will actually be sent when this skill fires (the rest is truncated at answer time, to protect live-turn latency). A Skill is meant to be a short answer template, not a document — trim it with overwrite:true.`);

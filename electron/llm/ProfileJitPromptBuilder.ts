@@ -5,8 +5,7 @@
 // question + allowed evidence to the provider. It never writes the final answer.
 
 import type { AnswerType } from './AnswerPlanner';
-import type { CustomModeExecutionContract, SourceAuthority, SourceKind } from './customModeExecutionContract';
-import type { SourceOwner } from './sourceOwnership';
+import type { SourceOwner, SourceKind } from './sourceOwnership';
 import type { ProfileEvidenceSelection, ProfileEvidenceItem } from './manualProfileIntelligence';
 
 const XML_ESCAPE_RE = /[&<>]/g;
@@ -24,8 +23,8 @@ export interface BuildProfileJitPromptInput {
   answerType: AnswerType | string;
   answerShape?: string;
   sourceOwner: SourceOwner;
-  sourceAuthority?: SourceAuthority | string;
-  contract?: Pick<CustomModeExecutionContract, 'allowedSources' | 'forbiddenSources' | 'sourceAuthority'> | null;
+  sourceAuthority?: string;
+  contract?: { allowedSources?: SourceKind[]; forbiddenSources?: SourceKind[]; sourceAuthority?: string } | null;
   evidence?: ProfileEvidenceSelection | null;
   styleInstructions?: string | null;
   personaInstructions?: string | null;

@@ -31,8 +31,10 @@
 // the kill-switch escape hatch). The privacy/mode-boundary guarantees here
 // are therefore LIVE guarantees, not just proven-by-test.
 
-export type MemoryMode = 'general' | 'interview' | 'technical-interview' | 'looking-for-work'
-  | 'coding' | 'sales' | 'lecture' | 'team-meet' | 'recruiting' | 'negotiation';
+/** Memory-recall boundary for a turn (derived from the turn's answer type —
+ *  see liveSessionMemory.effectiveMemoryMode). The per-ModesManager-mode
+ *  boundaries (sales / lecture / team-meet / …) went with the Modes system. */
+export type MemoryMode = 'general' | 'coding' | 'negotiation';
 
 export type MemoryItemKind =
   | 'project'     // a named project on the table ("Natively", "TalentScope")
@@ -87,18 +89,9 @@ export interface MemoryRecall {
 // for that mode unless explicitCrossMode is set.
 const MODE_ALLOWED_KINDS: Record<MemoryMode, Set<MemoryItemKind>> = {
   general: new Set<MemoryItemKind>(['project', 'skill', 'company', 'person', 'topic', 'decision', 'objection', 'jd_topic']),
-  interview: new Set<MemoryItemKind>(['project', 'skill', 'company', 'jd_topic']),
-  'technical-interview': new Set<MemoryItemKind>(['project', 'skill', 'topic', 'jd_topic']),
-  'looking-for-work': new Set<MemoryItemKind>(['project', 'skill', 'company', 'jd_topic']),
   // Coding answers are profile-forbidden: NO project/company/skill recall unless the
   // user explicitly invites it. Only neutral topics (the algorithm at hand).
   coding: new Set<MemoryItemKind>(['topic']),
-  // Sales sees its own customer/objection context — NOT meeting decisions/action
-  // items (those belong to team-meet; leaking them into a sales pitch is wrong).
-  sales: new Set<MemoryItemKind>(['company', 'objection', 'person']),
-  lecture: new Set<MemoryItemKind>(['topic']),
-  'team-meet': new Set<MemoryItemKind>(['decision', 'person', 'company', 'topic']),
-  recruiting: new Set<MemoryItemKind>(['project', 'skill', 'company', 'jd_topic']),
   // Negotiation is the ONLY mode that may recall comp; it also sees role/jd context.
   negotiation: new Set<MemoryItemKind>(['comp', 'jd_topic', 'company']),
 };

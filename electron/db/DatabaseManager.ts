@@ -6,7 +6,7 @@ import { app } from 'electron';
 import fs from 'fs';
 import * as sqliteVec from 'sqlite-vec';
 import { buildLegacySpaceCaseSql } from '../rag/embeddingSpace';
-import type { ActionItem, DecisionItem, FollowUpDraft, MeetingSummaryGenerationMeta, MeetingSummaryModeMeta, MeetingSummarySectionV3, NoteBlock, PersonMention, QuestionItem, RiskItem, SourceQualityMeta, SpeakerLabelMap, SummaryStatus, TimelineItem } from '../services/meeting/types';
+import type { ActionItem, DecisionItem, FollowUpDraft, MeetingSummaryGenerationMeta, MeetingSummarySectionV3, NoteBlock, PersonMention, QuestionItem, RiskItem, SourceQualityMeta, SpeakerLabelMap, SummaryStatus, TimelineItem } from '../services/meeting/types';
 
 // Interfaces for our data objects
 export interface Meeting {
@@ -35,7 +35,6 @@ export interface Meeting {
         recipes?: Record<string, string>;
         noteBlocks?: NoteBlock[];
         sectionsV3?: MeetingSummarySectionV3[];
-        mode?: MeetingSummaryModeMeta;
         generation?: MeetingSummaryGenerationMeta;
         actionItemsStructured?: Array<{ id: string; text: string; owner?: string; deadline?: string; sourceTimestamp?: number }>;
         actionItemsV3?: ActionItem[];
@@ -1538,7 +1537,9 @@ export class DatabaseManager {
             }
         })();
 
-        if (pageRepairPending) {
+        // v35 drops mode_reference_files (Modes removed): nothing left to repair.
+        const pageRepairTableExists = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mode_reference_files'").get());
+        if (pageRepairPending && pageRepairTableExists) {
             console.log('[DatabaseManager] Applying migration v28 → v29: Repair v22 page_count/extracted_page_count corruption');
             try {
                 const repaired = this.db.prepare(`
@@ -1892,7 +1893,175 @@ export class DatabaseManager {
             }
         }
 
+        if (version < 35) {
+            console.log('[DatabaseManager] Applying migration v34 → v35: remove the Modes tables');
+            try {
+                this.migrateRemoveModes();
+                this.db.pragma('user_version = 35');
+            } catch (e) {
+                console.error('[DatabaseManager] v35 remove-modes failed (leaving version at 34 to retry next launch):', e);
+                return;
+            }
+        }
+
         console.log('[DatabaseManager] Migrations completed.');
+    }
+
+    /**
+     * v35: the Modes system was removed. Drops `modes`, `mode_reference_files`
+     * and `mode_note_sections`, and everything that only existed for them:
+     *
+     *   - OKF knowledge sources/packs built from mode reference files (and their
+     *     cards / entities / relations / index versions);
+     *   - mode reference-file chunks + index state in mode_reference_chunks /
+     *     mode_reference_index_state. Those two tables are KEPT — Interview
+     *     Knowledge stores its own chunks there (keyed by `ik_` doc ids) through
+     *     the shared ModeHybridRetriever — only the rows owned by a mode
+     *     reference file are deleted.
+     *
+     * Profile OKF packs ('__profile_okf__' owner) are preserved. knowledge_sources
+     * and knowledge_packs declared FKs to modes(id) / mode_reference_files(id),
+     * so both are rebuilt without them (SQLite cannot drop a constraint in place;
+     * this is the documented 12-step table rebuild). The `mode_id` column itself
+     * is kept as a plain owner tag so KnowledgePackStore's queries are unchanged.
+     *
+     * Idempotent: every step is guarded by table/column existence, so a retry
+     * after a partial failure (or a fresh install, which runs v11/v20/v23 first)
+     * converges on the same schema.
+     */
+    private migrateRemoveModes(): void {
+        const db = this.db;
+        if (!db) return;
+        const tableExists = (name: string): boolean => Boolean(
+            db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name),
+        );
+        const PROFILE_OWNER = '__profile_okf__';
+
+        // 1. Delete data that belonged to mode reference files. Children are
+        //    deleted explicitly rather than relying on ON DELETE CASCADE, so this
+        //    is correct whatever the connection's foreign_keys state is.
+        db.transaction(() => {
+            if (tableExists('knowledge_sources')) {
+                const doomedSources = `SELECT id FROM knowledge_sources WHERE mode_id IS NULL OR mode_id != '${PROFILE_OWNER}'`;
+                const doomedPacks = `SELECT id FROM knowledge_packs WHERE mode_id IS NULL OR mode_id != '${PROFILE_OWNER}' OR source_id IN (${doomedSources})`;
+                if (tableExists('knowledge_packs')) {
+                    for (const child of ['knowledge_cards', 'knowledge_entities', 'knowledge_relations']) {
+                        if (tableExists(child)) db.exec(`DELETE FROM ${child} WHERE pack_id IN (${doomedPacks})`);
+                    }
+                    if (tableExists('knowledge_cards')) db.exec(`DELETE FROM knowledge_cards WHERE source_id IN (${doomedSources})`);
+                    if (tableExists('knowledge_index_versions')) {
+                        db.exec(`DELETE FROM knowledge_index_versions WHERE source_id IN (${doomedSources}) OR pack_id IN (${doomedPacks})`);
+                    }
+                    db.exec(`DELETE FROM knowledge_packs WHERE id IN (${doomedPacks})`);
+                }
+                db.exec(`DELETE FROM knowledge_sources WHERE id IN (${doomedSources})`);
+            }
+            if (tableExists('mode_reference_files')) {
+                if (tableExists('mode_reference_chunks')) {
+                    db.exec(`DELETE FROM mode_reference_chunks WHERE file_id IN (SELECT id FROM mode_reference_files)`);
+                }
+                if (tableExists('mode_reference_index_state')) {
+                    db.exec(`DELETE FROM mode_reference_index_state WHERE file_id IN (SELECT id FROM mode_reference_files)`);
+                }
+            }
+        })();
+
+        // 2. Rebuild knowledge_sources / knowledge_packs without the FKs to the
+        //    Modes tables. foreign_keys must be OFF for the rebuild and can only
+        //    be toggled outside a transaction; it is restored afterwards.
+        const fkWasOn = Number(db.pragma('foreign_keys', { simple: true })) === 1;
+        const needsRebuild = (table: string): boolean => {
+            if (!tableExists(table)) return false;
+            const fks = db.prepare(`PRAGMA foreign_key_list(${table})`).all() as Array<{ table: string }>;
+            return fks.some((fk) => fk.table === 'modes' || fk.table === 'mode_reference_files');
+        };
+        const rebuildSources = needsRebuild('knowledge_sources');
+        const rebuildPacks = needsRebuild('knowledge_packs');
+        if (rebuildSources || rebuildPacks) {
+            if (fkWasOn) db.pragma('foreign_keys = OFF');
+            try {
+                db.transaction(() => {
+                    if (rebuildSources) {
+                        db.exec(`
+                            CREATE TABLE knowledge_sources_v35 (
+                                id TEXT PRIMARY KEY,
+                                type TEXT NOT NULL DEFAULT 'reference_file',
+                                file_id TEXT,
+                                mode_id TEXT,
+                                file_name TEXT,
+                                source_checksum TEXT NOT NULL,
+                                content_hash TEXT NOT NULL,
+                                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                                indexed_at TEXT,
+                                page_count INTEGER,
+                                extracted_page_count INTEGER,
+                                index_version TEXT NOT NULL DEFAULT 'knowledge_pack_v1',
+                                embedding_space TEXT
+                            );
+                        `);
+                        const cols = (db.prepare(`PRAGMA table_info(knowledge_sources)`).all() as Array<{ name: string }>)
+                            .map((c) => c.name)
+                            .filter((n) => ['id', 'type', 'file_id', 'mode_id', 'file_name', 'source_checksum', 'content_hash', 'created_at', 'indexed_at', 'page_count', 'extracted_page_count', 'index_version', 'embedding_space'].includes(n));
+                        const list = cols.join(', ');
+                        db.exec(`INSERT INTO knowledge_sources_v35 (${list}) SELECT ${list} FROM knowledge_sources`);
+                        db.exec(`DROP TABLE knowledge_sources`);
+                        db.exec(`ALTER TABLE knowledge_sources_v35 RENAME TO knowledge_sources`);
+                        db.exec(`
+                            CREATE INDEX IF NOT EXISTS idx_knowledge_sources_file_id ON knowledge_sources(file_id);
+                            CREATE INDEX IF NOT EXISTS idx_knowledge_sources_mode_id ON knowledge_sources(mode_id);
+                        `);
+                    }
+                    if (rebuildPacks) {
+                        db.exec(`
+                            CREATE TABLE knowledge_packs_v35 (
+                                id TEXT PRIMARY KEY,
+                                source_id TEXT NOT NULL,
+                                mode_id TEXT NOT NULL,
+                                file_name TEXT NOT NULL,
+                                index_md TEXT NOT NULL DEFAULT '',
+                                stats_json TEXT NOT NULL DEFAULT '{}',
+                                pack_version INTEGER NOT NULL DEFAULT 1,
+                                generated_by TEXT NOT NULL DEFAULT 'okf_extractor_v1',
+                                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                                FOREIGN KEY(source_id) REFERENCES knowledge_sources(id) ON DELETE CASCADE
+                            );
+                        `);
+                        const cols = (db.prepare(`PRAGMA table_info(knowledge_packs)`).all() as Array<{ name: string }>)
+                            .map((c) => c.name)
+                            .filter((n) => ['id', 'source_id', 'mode_id', 'file_name', 'index_md', 'stats_json', 'pack_version', 'generated_by', 'updated_at'].includes(n));
+                        const list = cols.join(', ');
+                        db.exec(`INSERT INTO knowledge_packs_v35 (${list}) SELECT ${list} FROM knowledge_packs`);
+                        db.exec(`DROP TABLE knowledge_packs`);
+                        db.exec(`ALTER TABLE knowledge_packs_v35 RENAME TO knowledge_packs`);
+                        db.exec(`
+                            CREATE INDEX IF NOT EXISTS idx_knowledge_packs_source_id ON knowledge_packs(source_id);
+                            CREATE INDEX IF NOT EXISTS idx_knowledge_packs_mode_id ON knowledge_packs(mode_id);
+                        `);
+                    }
+                    // Scoped to the knowledge tables: a pre-existing violation in an
+                    // unrelated table must not block this migration forever.
+                    const violations = ['knowledge_sources', 'knowledge_packs', 'knowledge_cards', 'knowledge_entities', 'knowledge_relations', 'knowledge_index_versions']
+                        .filter(tableExists)
+                        .flatMap((t) => db.prepare(`PRAGMA foreign_key_check(${t})`).all());
+                    if (violations.length > 0) {
+                        throw new Error(`foreign_key_check reported ${violations.length} violation(s) after the knowledge table rebuild`);
+                    }
+                })();
+            } finally {
+                if (fkWasOn) db.pragma('foreign_keys = ON');
+            }
+        }
+
+        // 3. Drop the Modes tables themselves (children first).
+        db.transaction(() => {
+            db.exec(`DROP TABLE IF EXISTS mode_note_sections`);
+            db.exec(`DROP TABLE IF EXISTS mode_reference_files`);
+            db.exec(`DROP TABLE IF EXISTS modes`);
+            // The v28/v29 page-count repair marker targeted mode_reference_files.
+            if (tableExists('app_state')) {
+                db.prepare('DELETE FROM app_state WHERE key = ?').run(PAGE_COUNT_REPAIR_PENDING_KEY);
+            }
+        })();
     }
 
     // ============================================
@@ -2176,7 +2345,6 @@ export class DatabaseManager {
     public saveTurnContextContract(row: {
         turnId: string;
         surface: string;
-        activeModeId?: string | null;
         answerShape: string;
         sourceOwner: string;
         requestedProperty?: string | null;
@@ -2194,7 +2362,7 @@ export class DatabaseManager {
             `).run(
                 row.turnId,
                 row.surface,
-                row.activeModeId ?? null,
+                null, // active_mode_id: column kept for old rows; Modes were removed
                 row.answerShape,
                 row.sourceOwner,
                 row.requestedProperty ?? null,
@@ -2208,150 +2376,11 @@ export class DatabaseManager {
     }
 
 
-    // ============================================
-    // Modes CRUD
-    // ============================================
-
-    public getModes(): any[] {
-        if (!this.db) return [];
-        try {
-            return this.db.prepare('SELECT * FROM modes ORDER BY created_at ASC').all();
-        } catch (e) {
-            console.error('[DatabaseManager] getModes failed:', e);
-            return [];
-        }
-    }
-
-    public getActiveMode(): any | null {
-        if (!this.db) return null;
-        try {
-            return this.db.prepare('SELECT * FROM modes WHERE is_active = 1 LIMIT 1').get() ?? null;
-        } catch (e) {
-            console.error('[DatabaseManager] getActiveMode failed:', e);
-            return null;
-        }
-    }
-
-    public createMode(mode: { id: string; name: string; templateType: string; customContext: string; sourceContractJson?: string }): void {
-        if (!this.db) return;
-        try {
-            this.db.prepare(`
-                INSERT INTO modes (id, name, template_type, custom_context, is_active, source_contract_json)
-                VALUES (?, ?, ?, ?, 0, ?)
-            `).run(mode.id, mode.name, mode.templateType, mode.customContext, mode.sourceContractJson ?? null);
-        } catch (e) {
-            console.error('[DatabaseManager] createMode failed:', e);
-        }
-    }
-
-    /** Mark/unmark a mode as an app default (migration v26). */
-    public setModeBuiltin(id: string, isBuiltin: boolean): void {
-        if (!this.db) return;
-        try {
-            this.db.prepare('UPDATE modes SET is_builtin = ? WHERE id = ?').run(isBuiltin ? 1 : 0, id);
-        } catch (e) {
-            console.error('[DatabaseManager] setModeBuiltin failed:', e);
-        }
-    }
-
-    public updateMode(id: string, updates: { name?: string; templateType?: string; customContext?: string; sourceContractJson?: string | null }): void {
-        if (!this.db) return;
-        try {
-            if (updates.name !== undefined) {
-                this.db.prepare('UPDATE modes SET name = ? WHERE id = ?').run(updates.name, id);
-            }
-            if (updates.templateType !== undefined) {
-                this.db.prepare('UPDATE modes SET template_type = ? WHERE id = ?').run(updates.templateType, id);
-            }
-            if (updates.customContext !== undefined) {
-                this.db.prepare('UPDATE modes SET custom_context = ? WHERE id = ?').run(updates.customContext, id);
-            }
-            if (updates.sourceContractJson !== undefined) {
-                this.db.prepare('UPDATE modes SET source_contract_json = ? WHERE id = ?').run(updates.sourceContractJson, id);
-            }
-        } catch (e) {
-            console.error('[DatabaseManager] updateMode failed:', e);
-        }
-    }
-
-    public deleteMode(id: string): void {
-        if (!this.db) return;
-        try {
-            this.db.prepare('DELETE FROM modes WHERE id = ?').run(id);
-        } catch (e) {
-            console.error('[DatabaseManager] deleteMode failed:', e);
-        }
-    }
-
-    public setActiveMode(id: string | null): void {
-        if (!this.db) return;
-        try {
-            const txn = this.db.transaction(() => {
-                this.db!.prepare('UPDATE modes SET is_active = 0').run();
-                if (id) {
-                    const result = this.db!.prepare('UPDATE modes SET is_active = 1 WHERE id = ?').run(id);
-                    if (result.changes === 0) {
-                        console.warn(`[DatabaseManager] setActiveMode: no mode found with id "${id}" — active mode cleared`);
-                    }
-                }
-            });
-            txn();
-        } catch (e) {
-            console.error('[DatabaseManager] setActiveMode failed:', e);
-        }
-    }
-
-    public getReferenceFiles(modeId: string): any[] {
-        if (!this.db) return [];
-        try {
-            return this.db.prepare('SELECT * FROM mode_reference_files WHERE mode_id = ? ORDER BY created_at ASC').all(modeId);
-        } catch (e) {
-            console.error('[DatabaseManager] getReferenceFiles failed:', e);
-            return [];
-        }
-    }
-
-    public addReferenceFile(file: {
-        id: string;
-        modeId: string;
-        fileName: string;
-        content: string;
-        pageCount?: number;
-        extractedPageCount?: number;
-    }): void {
-        if (!this.db) throw new Error('Database not initialized');
-        try {
-            this.db.prepare(`
-                INSERT INTO mode_reference_files (id, mode_id, file_name, content, page_count, extracted_page_count)
-                VALUES (?, ?, ?, ?, ?, ?)
-            `).run(
-                file.id,
-                file.modeId,
-                file.fileName,
-                file.content,
-                file.pageCount ?? null,
-                file.extractedPageCount ?? null,
-            );
-        } catch (e) {
-            console.error('[DatabaseManager] addReferenceFile failed:', e);
-            throw e;
-        }
-    }
-
-    public deleteReferenceFile(id: string): void {
-        if (!this.db) return;
-        try {
-            this.db.prepare('DELETE FROM mode_reference_files WHERE id = ?').run(id);
-        } catch (e) {
-            console.error('[DatabaseManager] deleteReferenceFile failed:', e);
-        }
-    }
-
     // ── OKF Knowledge Packs (Phase 2) ───────────────────────────────
     // CRUD for knowledge_sources/knowledge_packs/knowledge_cards/knowledge_entities/
-    // knowledge_relations/knowledge_index_versions. All rows cascade-delete via FK
-    // when the owning mode_reference_files / modes row is deleted — see migration
-    // v19→v20. Row shapes are intentionally untyped (`any`) at this layer; typed
+    // knowledge_relations/knowledge_index_versions. Packs/cards/entities/relations
+    // cascade-delete via FK when their knowledge_sources row is deleted (v19→v20;
+    // the FKs to the removed Modes tables were dropped in v35). Row shapes are intentionally untyped (`any`) at this layer; typed
     // mapping happens in electron/services/knowledge/KnowledgePackStore.ts.
 
     public upsertKnowledgeSource(source: {
@@ -2663,87 +2692,6 @@ export class DatabaseManager {
         sets.push('card_version = card_version + 1', 'updated_at = CURRENT_TIMESTAMP');
         values.push(id);
         this.db.prepare(`UPDATE knowledge_cards SET ${sets.join(', ')} WHERE id = ?`).run(...values);
-    }
-
-    // ── Note Sections ─────────────────────────────────────────────
-
-    public getNoteSections(modeId: string): any[] {
-        if (!this.db) return [];
-        try {
-            return this.db.prepare(
-                'SELECT * FROM mode_note_sections WHERE mode_id = ? ORDER BY sort_order ASC, created_at ASC'
-            ).all(modeId);
-        } catch (e) {
-            console.error('[DatabaseManager] getNoteSections failed:', e);
-            return [];
-        }
-    }
-
-    public addNoteSection(section: { id: string; modeId: string; title: string; description: string; sortOrder: number }): void {
-        if (!this.db) return;
-        try {
-            this.db.prepare(`
-                INSERT INTO mode_note_sections (id, mode_id, title, description, sort_order)
-                VALUES (?, ?, ?, ?, ?)
-            `).run(section.id, section.modeId, section.title, section.description, section.sortOrder);
-        } catch (e) {
-            console.error('[DatabaseManager] addNoteSection failed:', e);
-        }
-    }
-
-    public updateNoteSection(id: string, updates: { title?: string; description?: string; sortOrder?: number; compiledPrompt?: string }): void {
-        if (!this.db) return;
-        try {
-            if (updates.title !== undefined) {
-                this.db.prepare('UPDATE mode_note_sections SET title = ? WHERE id = ?').run(updates.title, id);
-            }
-            if (updates.description !== undefined) {
-                this.db.prepare('UPDATE mode_note_sections SET description = ? WHERE id = ?').run(updates.description, id);
-            }
-            if (updates.sortOrder !== undefined) {
-                this.db.prepare('UPDATE mode_note_sections SET sort_order = ? WHERE id = ?').run(updates.sortOrder, id);
-            }
-            if (updates.compiledPrompt !== undefined) {
-                try { this.db.prepare('UPDATE mode_note_sections SET compiled_prompt = ? WHERE id = ?').run(updates.compiledPrompt, id); } catch { /* column may not exist on very old DB */ }
-            }
-        } catch (e) {
-            console.error('[DatabaseManager] updateNoteSection failed:', e);
-        }
-    }
-
-    /** Look up the mode that owns a given note-section id (used by the prompt compiler). */
-    public getNoteSectionOwnerMode(sectionId: string): { sectionId: string; modeId: string; title: string; description: string; templateType?: string } | null {
-        if (!this.db) return null;
-        try {
-            const row = this.db.prepare(`
-                SELECT s.id as section_id, s.mode_id, s.title, s.description, m.template_type
-                FROM mode_note_sections s JOIN modes m ON m.id = s.mode_id
-                WHERE s.id = ?
-            `).get(sectionId) as any;
-            if (!row) return null;
-            return { sectionId: row.section_id, modeId: row.mode_id, title: row.title, description: row.description, templateType: row.template_type };
-        } catch (e) {
-            console.error('[DatabaseManager] getNoteSectionOwnerMode failed:', e);
-            return null;
-        }
-    }
-
-    public deleteNoteSection(id: string): void {
-        if (!this.db) return;
-        try {
-            this.db.prepare('DELETE FROM mode_note_sections WHERE id = ?').run(id);
-        } catch (e) {
-            console.error('[DatabaseManager] deleteNoteSection failed:', e);
-        }
-    }
-
-    public deleteAllNoteSections(modeId: string): void {
-        if (!this.db) return;
-        try {
-            this.db.prepare('DELETE FROM mode_note_sections WHERE mode_id = ?').run(modeId);
-        } catch (e) {
-            console.error('[DatabaseManager] deleteAllNoteSections failed:', e);
-        }
     }
 
     // ============================================
@@ -3788,17 +3736,6 @@ natively.contact@gmail.com`;
                     warnings: [
                         "Speaker labels are low quality; verify owners and quotes before sharing.",
                     ],
-                },
-
-                // CARD 2 — mode auto-detect suggestion (detected differs from selected, conf ≥ 0.5).
-                mode: {
-                    selectedModeId: 'mode_general_default',
-                    selectedModeName: 'General',
-                    selectedTemplateType: 'general',
-                    detectedModeId: 'mode_product_demo',
-                    detectedModeName: 'Product Demo',
-                    detectedConfidence: 0.78,
-                    summaryModeUsed: 'general',
                 },
 
                 // CARD 3 — cross-meeting recall (stillOpen non-empty).

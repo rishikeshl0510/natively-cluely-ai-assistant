@@ -39,58 +39,35 @@ export interface LiveResolveInput {
   previousAnswerType?: AnswerType;
   /** A skill already on the table, if known. */
   lastSkill?: string;
-  /** Active ModesManager mode → memory mode + surface. */
+  /** Memory boundary (see effectiveMemoryMode) + clarification surface. */
   mode: MemoryMode;
   surface: FollowUpSurface;
   /** "now" in the same unit as turn.t (defaults to the latest turn's t). */
   now?: number;
 }
 
-/** Map a ModesManager mode id → SessionMemory MemoryMode. */
-export function toMemoryMode(modeId: string | undefined): MemoryMode {
-  switch (modeId) {
-    case 'technical-interview': return 'technical-interview';
-    case 'looking-for-work': return 'looking-for-work';
-    case 'recruiting': return 'recruiting';
-    case 'sales': return 'sales';
-    case 'lecture': return 'lecture';
-    case 'team-meet': return 'team-meet';
-    case 'general': default: return 'general';
-  }
-}
-
 // Answer types whose context policy demands the RESTRICTIVE coding/negotiation memory
-// boundary regardless of the ambient ModesManager mode (code-review 2026-06-07c HIGH:
-// a coding/SQL question asked inside a `technical-interview` session must NOT recall
-// the interview project — the ModesManager mode alone can't express that, so derive
-// the memory mode from the QUESTION's intent).
+// boundary (code-review 2026-06-07c HIGH: a coding/SQL question must NOT recall the
+// interview project, so the memory boundary is derived from the QUESTION's intent).
 const CODING_FORBIDDEN_TYPES = new Set<AnswerType>([
   'coding_question_answer', 'dsa_question_answer', 'technical_concept_answer',
   'system_design_answer', 'debugging_question_answer',
 ]);
 
 /**
- * The EFFECTIVE memory mode for a turn: the ambient ModesManager mode, overridden to
- * the restrictive `coding` boundary when the question is a coding/technical answer
- * (project/skill/profile recall forbidden) or to `negotiation` when it's a comp
- * question (so comp can surface). Falls back to the ambient mode.
+ * The EFFECTIVE memory boundary for a turn: the restrictive `coding` boundary when
+ * the question is a coding/technical answer (project/skill/profile recall forbidden),
+ * `negotiation` when it's a comp question (so comp can surface), else `general`.
  */
-export function effectiveMemoryMode(modeId: string | undefined, answerType: AnswerType | undefined): MemoryMode {
+export function effectiveMemoryMode(answerType: AnswerType | undefined): MemoryMode {
   if (answerType && CODING_FORBIDDEN_TYPES.has(answerType)) return 'coding';
   if (answerType === 'negotiation_answer') return 'negotiation';
-  return toMemoryMode(modeId);
+  return 'general';
 }
 
-/** Map a ModesManager mode id → the follow-up clarification surface. */
-export function toSurface(modeId: string | undefined, isWhatToAnswer: boolean): FollowUpSurface {
-  if (isWhatToAnswer) return 'what_to_answer';
-  switch (modeId) {
-    case 'sales': return 'sales';
-    case 'lecture': return 'lecture';
-    case 'team-meet': return 'meeting';
-    case 'technical-interview': case 'looking-for-work': case 'recruiting': return 'interview';
-    default: return 'manual';
-  }
+/** The follow-up clarification surface. */
+export function toSurface(isWhatToAnswer: boolean): FollowUpSurface {
+  return isWhatToAnswer ? 'what_to_answer' : 'manual';
 }
 
 /**

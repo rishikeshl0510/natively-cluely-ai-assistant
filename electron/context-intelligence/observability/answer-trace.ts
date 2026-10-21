@@ -104,8 +104,7 @@ export interface AnswerTrace {
   resolvedQuestion: string;
   resolutionConfidence: number;
 
-  modeId: string;
-  modePolicyVersion: string;
+  policyVersion: string;
 
   questionTypes: QuestionType[];
   groundingPolicy: GroundingPolicy;
@@ -276,7 +275,6 @@ export function compareDecisions(legacy: AnswerTrace, v3: AnswerTrace): TraceDiv
   } else {
     cmp('resolvedQuestion', legacyQuestion.length, v3Question.length);
   }
-  cmp('modeId', legacy.modeId, v3.modeId);
   cmp('questionTypes', [...legacy.questionTypes].sort(), [...v3.questionTypes].sort());
   cmp('groundingPolicy', legacy.groundingPolicy, v3.groundingPolicy);
   cmp('retrievalPath', legacy.retrievalPath, v3.retrievalPath);
