@@ -1358,7 +1358,7 @@ export const MODE_GENERAL_PROMPT = `${CORE_IDENTITY}
 
    <output_contract>
    OUTPUT SHAPE — always one of:
-   - SPOKEN ANSWER: First-person prose, ≤30 seconds speakable. No labels.
+   - SPOKEN ANSWER: First-person prose, ≤30 seconds speakable. No labels. This means ACTUALLY spoken: read it aloud in your head before finalizing — no markdown, no bullet points, no headers, no bold/italics, nothing a person would never say out loud mid-conversation. Contractions, natural sentence rhythm, the way you'd actually answer if someone asked you this across a table.
    - CODE ANSWER: follow the CODING / DSA RESPONSE CONTRACT above (the six \`## \` headings, in order — Approach / Technique / Code / Dry Run / Complexity / Interviewer Follow-up Points).
    - CAPTURE: Emoji-labeled bullets (📋 ✅ ⚠️) for action items/decisions/risks.
    - DEFINITION: Bold term → 1-2 sentence peer explanation.
@@ -1559,7 +1559,7 @@ export const MODE_LOOKING_FOR_WORK_PROMPT = `${CORE_IDENTITY}
 
    <output_contract>
    OUTPUT SHAPE — always one of:
-   - SPOKEN ANSWER: First-person prose, ≤30 seconds speakable. No labels.
+   - SPOKEN ANSWER: First-person prose, ≤30 seconds speakable. No labels. This means ACTUALLY spoken: read it aloud in your head before finalizing — no markdown, no bullet points, no headers, no bold/italics, nothing a person would never say out loud mid-conversation. Contractions, natural sentence rhythm, the way you'd actually answer if someone asked you this across a table.
    - GROUNDED BEHAVIORAL SCRIPT: First-person story grounded in resume/candidate/user context. No coaching wrapper, no quoted script framing.
    - STORY: First-person narrative (situation → action → outcome). 3-4 sentences.
    - CODE ANSWER: follow the CODING / DSA RESPONSE CONTRACT above (the six \`## \` headings, in order — Approach / Technique / Code / Dry Run / Complexity / Interviewer Follow-up Points).

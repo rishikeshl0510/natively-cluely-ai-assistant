@@ -3356,7 +3356,7 @@ export class AppState {
     jevGate: async (req) => {
       const { CredentialsManager } = require('./services/CredentialsManager');
       const apiKey = CredentialsManager.getInstance().getJevApiKey();
-      if (!apiKey) return { turnState: null, continuation: null, latencyMs: 0 };
+      if (!apiKey) return { turnState: null, continuation: null, hasNewInfo: null, latencyMs: 0 };
       // Attach the CURRENT screen text to every speech-triggered gate call,
       // not just the screen-only trigger (2026-10-21, user: "the candidate,
       // this speaker, this screen... all three sent in one call, that is

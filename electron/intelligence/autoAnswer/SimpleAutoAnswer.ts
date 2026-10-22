@@ -57,7 +57,7 @@ import type { AutoAnswerQuestion, AutoAnswerTelemetryEvent } from './AutoAnswerT
 import type { JevGateResult } from './JevGate';
 
 /** Default "nothing to say" shape — used whenever Jev is absent/unconfigured, so every field reads as the explicit "fall back to the existing heuristic" null. */
-const NULL_JEV_GATE: JevGateResult = { turnState: null, continuation: null, latencyMs: 0 };
+const NULL_JEV_GATE: JevGateResult = { turnState: null, continuation: null, hasNewInfo: null, latencyMs: 0 };
 
 /** Interviewer-side prefilter: a candidate that is nothing but acknowledgements never costs a judge call. */
 export const USER_BACKCHANNEL = /^(?:(?:yeah|yes|yep|yup|ya|mm-?hm+|mhm+|uh-?huh|ok(?:ay)?|right|sure|cool|got it|i see|nice|great|perfect|exactly|interesting|makes sense|sounds good|true|correct|wow|oh|ah|hm+|haha+|alright|of course|fair enough|no problem|totally|absolutely|definitely|indeed|good|fine)[\s,.!?-]*){1,4}$/i;
@@ -404,6 +404,14 @@ export class SimpleAutoAnswerEngine {
     /** Latest candidate interim when the provider never finalized it — see onCandidateStoppage's fallback. */
     private lastCandidateInterim = '';
     private lastCandidateInterimAt = 0;
+    /** The last raw segment text actually processed (final OR interim), for
+     *  the duplicate-re-send guard just below (2026-10-22, live bug: the
+     *  timer was re-arming on EVERY ingest call unconditionally, so a
+     *  provider re-sending an unchanged interim/final — observed live,
+     *  roughly once a second, hours after the user had stopped talking —
+     *  kept perpetually resetting the debounce and re-firing Jev on stale
+     *  text, with no real new speech involved at all). */
+    private lastCandidateRawText = '';
     private candidateTimer: ClockTimer | null = null;
     /**
      * An in-flight (or already-resolved) Jev gate call for THIS candidate key.
@@ -521,6 +529,17 @@ export class SimpleAutoAnswerEngine {
         // worth a judge call either way.
         if (!text) return;
         if (text.split(/\s+/).filter(Boolean).length < 2) return;
+        // DUPLICATE RE-SEND GUARD (2026-10-22, live bug): a provider re-
+        // sending the exact same segment text (an unchanged interim
+        // "keepalive", or a duplicate final) must NOT be treated as new
+        // speech — it previously re-armed the timer unconditionally below,
+        // so a repeating duplicate perpetually reset the debounce and kept
+        // re-firing Jev on stale, already-judged text, confirmed live with
+        // zero genuinely new speech between repeats. A real continuation
+        // always differs by at least the words added since the last chunk,
+        // so an EXACT match this strict only ever rejects true duplicates.
+        if (text === this.lastCandidateRawText) return;
+        this.lastCandidateRawText = text;
         // PROVIDER NEVER FINALIZED (2026-09-28, same root cause and fix as
         // onStoppage's interviewer-side one): arm/re-arm the debounce on
         // EVERY candidate text update, final or not, and track the latest
@@ -595,7 +614,7 @@ export class SimpleAutoAnswerEngine {
         let jev: JevGateResult = NULL_JEV_GATE;
         if (jevPromise) {
             jev = await jevPromise;
-            _atrace(`${key.slice(0, 24)} candidate jev gate (${jev.latencyMs}ms): turnState=${jev.turnState} continuation=${jev.continuation}`);
+            _atrace(`${key.slice(0, 24)} candidate jev gate (${jev.latencyMs}ms): turnState=${jev.turnState} continuation=${jev.continuation} hasNewInfo=${jev.hasNewInfo}`);
         }
         if (jev.turnState === 'not_answerable') {
             this.emit({ name: 'auto_answer_ignored', skipReason: 'backchannel', candidateWordCount: candidate.split(/\s+/).filter(Boolean).length });
@@ -611,6 +630,28 @@ export class SimpleAutoAnswerEngine {
             if (priorKey.length > 0 && key.length > priorKey.length && key.startsWith(priorKey)) {
                 continuationOf = this.lastAnsweredQuestionId;
             }
+        }
+
+        // An answer already stands for this: never regenerate (2026-10-22,
+        // user: "if the answer is already given... I think it gets
+        // triggered when the candidate talks" — confirmed scope: "yes" to
+        // skip entirely, not just mark-and-regenerate). Flagging this as a
+        // continuation (above) used to still fall through to a FULL fresh
+        // generation, "instructed to stay consistent" with the prior answer
+        // — which produced a complete rewrite, worded slightly differently,
+        // that replaced the one already on screen every time the candidate
+        // paused mid-explanation. The fix is to not generate at all here:
+        // continuing to talk about an already-answered question is not new
+        // information that needs a new answer. `lastJudgedKey` is still
+        // updated so this exact text never re-reaches this point again.
+        // Only skip regeneration when continuing AND nothing new was added
+        // (2026-10-22 follow-up): hasNewInfo===false is the low-bar "pure
+        // restatement" signal; null (Jev unsure/unavailable) must NOT skip.
+        if (continuationOf && jev.hasNewInfo === false) {
+            this.lastJudgedKey = key;
+            this.emit({ name: 'auto_answer_ignored', skipReason: 'duplicate', candidateWordCount: candidate.split(/\s+/).filter(Boolean).length });
+            this.host.logContent?.('candidate continuation with no new info — not regenerating', candidate);
+            return;
         }
 
         const id = `${this.host.meetingGeneration()}-c${++this.sequence}`;
@@ -1171,6 +1212,7 @@ export class SimpleAutoAnswerEngine {
         if (this.candidateTimer) { this.clock.clearTimeout(this.candidateTimer); this.candidateTimer = null; }
         this.candidateParts = [];
         this.lastCandidateInterim = '';
+        this.lastCandidateRawText = '';
         this.lastCandidateInterimAt = 0;
         this.pendingJevGate = null;
         this.bumpJudgeSeq('meeting_reset');

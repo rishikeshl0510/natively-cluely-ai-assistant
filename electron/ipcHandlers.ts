@@ -9136,6 +9136,25 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
   });
 
+  // Manual re-index trigger (2026-10-22, user: "can you add a button at
+  // least so we can manually trigger indexing" — docs added via the MCP
+  // server were observed stuck at 0 chunks indefinitely with the automatic
+  // startup/lazy ensureAllIndexed() kicks never visibly completing for
+  // them). Same underlying call as those automatic kicks
+  // (ensureAllIndexed(), now with per-document error isolation and
+  // diagnostic logging — see that method's own comments), just reachable
+  // on demand instead of only at startup or before a live retrieval.
+  safeHandle('knowledge-doc:reindex-all', async () => {
+    try {
+      const { InterviewKnowledgeRetriever } = require('./services/interviewKnowledge/InterviewKnowledgeRetriever');
+      await InterviewKnowledgeRetriever.getInstance().ensureAllIndexed();
+      return { success: true };
+    } catch (e: any) {
+      console.error('[IPC] knowledge-doc:reindex-all error:', e);
+      return { success: false, error: e?.message || String(e) };
+    }
+  });
+
   // ── OKF Knowledge Packs (Phase 5 UI) ────────────────────────────
   // All handlers are no-ops (empty result) when okfKnowledgeUi is off, so
   // the renderer can safely call them unconditionally — the UI itself is

@@ -356,6 +356,7 @@ export interface ElectronAPI {
   knowledgeDocDelete: (id: string) => Promise<{ success: boolean; error?: string }>
   knowledgeDocSetCollection: (id: string, collectionId: string | null) => Promise<{ success: boolean; error?: string }>
   knowledgeDocGetStatus: (id: string) => Promise<{ success: boolean; status: string; chunkCount: number; error?: string }>
+  knowledgeDocReindexAll: () => Promise<{ success: boolean; error?: string }>
   knowledgeCollectionCreate: (params: { name: string; interviewerName?: string; contextNotes?: string }) => Promise<{ success: boolean; collection?: { id: string; name: string; interviewerName: string | null; contextNotes: string | null; createdAt: string }; error?: string }>
   knowledgeCollectionList: () => Promise<{ success: boolean; collections: Array<{ id: string; name: string; interviewerName: string | null; contextNotes: string | null; createdAt: string }>; error?: string }>
   knowledgeCollectionUpdate: (id: string, updates: { name?: string; interviewerName?: string | null; contextNotes?: string | null }) => Promise<{ success: boolean; error?: string }>

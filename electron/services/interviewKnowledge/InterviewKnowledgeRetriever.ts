@@ -389,11 +389,33 @@ export class InterviewKnowledgeRetriever {
      */
     public async ensureAllIndexed(): Promise<void> {
         const retriever = this.ensureHybridRetriever();
-        if (!retriever) return;
+        if (!retriever) {
+            console.warn('[InterviewKnowledgeRetriever] ensureAllIndexed: no hybrid retriever available (pipeline not injected yet, or DB unavailable) — skipping this pass entirely.');
+            return;
+        }
+        const allDocs = this.list();
+        const pending = allDocs.filter((d) => {
+            const s = retriever.getFileIndexStatus(d.id);
+            return s.status === 'pending' || s.status === 'lexical_only' || s.status === 'failed';
+        });
+        console.log(`[InterviewKnowledgeRetriever] ensureAllIndexed: ${allDocs.length} total docs, ${pending.length} need indexing (${pending.map((d) => d.title).join(', ')})`);
+        // Per-document error isolation (2026-10-22, live bug: MCP-created docs
+        // stuck at 0 chunks indefinitely, silently — this loop previously had
+        // NO try/catch at all, unlike indexDoc()'s single-doc path just above,
+        // which does. One throwing document (a transient embedding-API error,
+        // a malformed field) aborted the ENTIRE batch — every doc after the
+        // failing one in iteration order never even got attempted, on every
+        // startup kick and every lazy per-turn kick, with nothing logged
+        // anywhere to explain why. Each document now gets its own isolated
+        // attempt; one failure no longer blocks the rest.
         for (const doc of this.list()) {
             const status = retriever.getFileIndexStatus(doc.id);
             if (status.status === 'pending' || status.status === 'lexical_only' || status.status === 'failed') {
-                await retriever.indexFile(this.toReferenceFile(doc));
+                try {
+                    await retriever.indexFile(this.toReferenceFile(doc));
+                } catch (e) {
+                    console.warn(`[InterviewKnowledgeRetriever] ensureAllIndexed: indexing failed for doc ${doc.id} (${doc.title}), continuing with the rest:`, e instanceof Error ? e.message : e);
+                }
             }
         }
     }

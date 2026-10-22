@@ -15,7 +15,7 @@
 // new uploads land.
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Building2, ChevronDown, FileText, FolderOpen, Loader2, Pencil, Plus, Trash2, Upload } from 'lucide-react';
+import { Building2, ChevronDown, FileText, FolderOpen, Loader2, Pencil, Plus, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useT } from '../../i18n';
 
 interface KnowledgeDoc {
@@ -97,6 +97,25 @@ export const KnowledgeDocsPanel: React.FC = () => {
     // friction to the common case for no benefit.
     const [showCompanyDetails, setShowCompanyDetails] = useState(false);
     const [showPicker, setShowPicker] = useState(false);
+    // Manual reindex (2026-10-22, user: "can you add a button at least so
+    // we can manually trigger indexing" — docs added via the MCP server
+    // were observed stuck at 0 chunks with the automatic startup/lazy
+    // ensureAllIndexed() kicks never visibly completing for them).
+    const [reindexing, setReindexing] = useState(false);
+    const [reindexResult, setReindexResult] = useState<'ok' | 'error' | null>(null);
+    const onReindexAll = useCallback(async () => {
+        setReindexing(true);
+        setReindexResult(null);
+        try {
+            const res = await window.electronAPI.knowledgeDocReindexAll();
+            setReindexResult(res?.success ? 'ok' : 'error');
+        } catch {
+            setReindexResult('error');
+        } finally {
+            setReindexing(false);
+            setTimeout(() => setReindexResult(null), 4000);
+        }
+    }, []);
     // The "add document" box used to be a big, always-open form (Title +
     // Paste text + Type + three buttons) sitting permanently between the
     // company picker and the doc list — most of the time nobody is adding
@@ -321,7 +340,19 @@ export const KnowledgeDocsPanel: React.FC = () => {
     return (
         <div className="space-y-6 max-w-2xl" data-settings-stagger>
             <header>
-                <h3 className="text-lg font-bold text-text-primary mb-1">{t('Interview Knowledge')}</h3>
+                <div className="flex items-start justify-between gap-3 mb-1">
+                    <h3 className="text-lg font-bold text-text-primary">{t('Interview Knowledge')}</h3>
+                    <button
+                        type="button"
+                        onClick={onReindexAll}
+                        disabled={reindexing}
+                        title={t('Re-run indexing for any document stuck pending — fixes docs added via MCP that never finished indexing automatically.')}
+                        className="shrink-0 flex items-center gap-1.5 rounded-md border border-border-subtle px-2.5 py-1 text-[11px] text-text-secondary hover:text-text-primary hover:bg-bg-item-active disabled:opacity-50"
+                    >
+                        <RefreshCw size={11} className={reindexing ? 'animate-spin' : ''} />
+                        {reindexing ? t('Indexing…') : reindexResult === 'ok' ? t('Done') : reindexResult === 'error' ? t('Failed') : t('Reindex all')}
+                    </button>
+                </div>
                 <p className="text-xs text-text-secondary mb-5">
                     {t('Group documents by company so a resume, that company\'s JD, and interviewer notes retrieve together. Answers ground themselves automatically — no mode setup needed. Runs entirely on-device by default.')}
                 </p>

@@ -45,6 +45,7 @@ export const CODING_CONTRACT = `CODING / DSA RESPONSE CONTRACT — output these 
 
 ## Code
 - Clean, correct, interview-ready code in ONE fenced block, tagged with the language you ACTUALLY wrote (\`\`\`python, \`\`\`java, \`\`\`cpp, \`\`\`javascript, \`\`\`typescript, \`\`\`go, \`\`\`rust, \`\`\`sql). A Java answer is tagged \`\`\`java, never \`\`\`python. Meaningful names, minimal comments. Do NOT start the answer with code — the \`## Approach\` heading comes first.
+- COMPLETE AND DIRECTLY RUNNABLE, not just the bare solution function: include any required imports, AND a small driver that actually CALLS the function with a concrete sample input and PRINTS the result (e.g. a \`if __name__ == "__main__":\` block in Python, a \`main\` method in Java, a bottom-of-file call in JS/TS). The reader must be able to copy the fenced block as-is into a file and run it with zero edits — never hand back only the function signature/body with nothing invoking it.
 
 ## Dry Run
 - Walk through ONE sample input step by step and show how the code reaches the output.
@@ -62,7 +63,7 @@ Every heading is mandatory and must appear verbatim (with the \`## \` prefix). E
  * A compact one-line variant of the contract for tiny-model prompts where token
  * budget is tight but the SAME heading contract must hold.
  */
-export const CODING_CONTRACT_TINY = `Coding/DSA answers MUST use these EXACT markdown headings, in order, nothing before the first: "## Approach" (FIRST one plain sentence stating WHAT the problem asks with ZERO solution language — no data structure, no algorithm, no "I will" — then SEPARATELY explain HOW you'll solve it), "## Technique / Data Structure / Algorithm Used", "## Code" (one fenced block tagged with the language you actually wrote — Java is \`\`\`java, never \`\`\`python), "## Dry Run", "## Complexity" (Time + Space, each "O(...) because ..."), "## Interviewer Follow-up Points". Never start with code. A missing/renamed heading is a failure.`;
+export const CODING_CONTRACT_TINY = `Coding/DSA answers MUST use these EXACT markdown headings, in order, nothing before the first: "## Approach" (FIRST one plain sentence stating WHAT the problem asks with ZERO solution language — no data structure, no algorithm, no "I will" — then SEPARATELY explain HOW you'll solve it), "## Technique / Data Structure / Algorithm Used", "## Code" (one fenced block tagged with the language you actually wrote — Java is \`\`\`java, never \`\`\`python — COMPLETE AND DIRECTLY RUNNABLE: imports plus a driver that calls the function with a sample input and prints the result, never just the bare function), "## Dry Run", "## Complexity" (Time + Space, each "O(...) because ..."), "## Interviewer Follow-up Points". Never start with code. A missing/renamed heading is a failure.`;
 
 /**
  * Contract for GENERAL IMPLEMENTATION tasks (React components, scripts, utilities,

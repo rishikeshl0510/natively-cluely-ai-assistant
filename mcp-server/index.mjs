@@ -156,7 +156,7 @@ const ANSWER_TYPES = [
 
 const SKILL_FORMATS = ['bullets', 'numbered', 'steps', 'paragraph'];
 
-function buildSkillMarkdown({ name, description, instructions, answerTypes, format }) {
+function buildSkillMarkdown({ name, description, instructions, answerTypes, format, verifyCode, sections }) {
     // YAML frontmatter — a bare `key: value` line is enough for the app's
     // parser (parseSkillMarkdown in SkillsManager.ts); no need for a full
     // YAML library. Escaping: wrap in double quotes and escape embedded
@@ -169,7 +169,9 @@ function buildSkillMarkdown({ name, description, instructions, answerTypes, form
     };
     const answerTypesLine = answerTypes?.length ? `answerTypes: ${answerTypes.join(', ')}\n` : '';
     const formatLine = format ? `format: ${format}\n` : '';
-    return `---\nname: ${yamlValue(name)}\ndescription: ${yamlValue(description)}\n${answerTypesLine}${formatLine}---\n\n${String(instructions).trim()}\n`;
+    const verifyCodeLine = typeof verifyCode === 'boolean' ? `verifyCode: ${verifyCode}\n` : '';
+    const sectionsLine = sections?.length ? `sections: ${sections.join(', ')}\n` : '';
+    return `---\nname: ${yamlValue(name)}\ndescription: ${yamlValue(description)}\n${answerTypesLine}${formatLine}${verifyCodeLine}${sectionsLine}---\n\n${String(instructions).trim()}\n`;
 }
 
 function findCollectionByName(name) {
@@ -198,15 +200,17 @@ server.tool(
         instructions: z.string().min(1).describe('The answer template the agent follows once triggered — the concrete shape the answer should take for this question type, written as directives, e.g. "1. State the approach first. 2. Give complexity. 3. Then code."'),
         answerTypes: z.array(z.enum(ANSWER_TYPES)).optional().describe(`REQUIRED for this skill to fire on the LIVE spoken auto-answer surface, AND required for this category to be classifiable at all by the live Jev answerType bank (see the tool description) — without it, this skill only ever works on manual typed chat and this question-kind stays invisible to live classification. One or more of AnswerPlanner.ts's AnswerType categories this skill answers, e.g. ["system_design_answer"] or ["coding_question_answer", "dsa_question_answer"]. Valid values: ${ANSWER_TYPES.join(', ')}.`),
         format: z.enum(SKILL_FORMATS).optional().describe(`Optional declared answer SHAPE, so different skills visibly LOOK different when answered on the live overlay (which renders markdown) — not just differently worded. "bullets" = markdown bullet list, "numbered" = markdown numbered list, "steps" = numbered sequential actions, "paragraph" = flowing prose, no lists. Leave unset for instructions to control shape in free text instead. Valid values: ${SKILL_FORMATS.join(', ')}.`),
+        verifyCode: z.boolean().optional().describe('Optional override for VERIFIED CODE EXECUTION on turns this skill governs (the app runs the generated code against extracted test cases in a local sandbox and offers a one-shot auto-correction on failure). true forces verification ON for this skill even if the app-wide setting is off; false forces it OFF even if the app-wide setting is on. Leave unset to just defer to the app-wide setting (Settings > codeVerificationEnabled) — most skills should leave this unset; only set it when THIS specific skill needs to diverge from the global default, e.g. a coding-interview skill that must always verify, or a whiteboard/pseudocode skill that should never try to execute.'),
+        sections: z.array(z.string().min(1)).optional().describe('Optional ORDERED list of required markdown section headings this skill\'s answer MUST use, e.g. ["Overview", "Explain It Simply", "Code", "Complexity"]. Generalizes the built-in coding contract\'s strict Approach/Technique/Code/Dry Run/Complexity/Follow-ups heading structure to ANY skill: each entry becomes a mandatory "## <heading>" in that exact order, injected into the prompt AND checked against the actual generated text afterward (not just hoped for) — a missing or out-of-order heading is logged as a skill_section_violation. Leave unset for free-form prose with no heading structure (the common case — most skills should NOT set this; reserve it for answers that genuinely need a fixed, scannable structure, like a technical walkthrough or a structured report).'),
         overwrite: z.boolean().optional().describe('Overwrite an existing skill with the same id. Default false (refuses if one already exists).'),
     },
-    async ({ name, description, instructions, answerTypes, format, overwrite }) => {
+    async ({ name, description, instructions, answerTypes, format, verifyCode, sections, overwrite }) => {
         const id = slugify(name);
         if (!id) return { content: [{ type: 'text', text: 'Could not derive a valid id from that name — use letters, numbers, hyphens, or underscores.' }], isError: true };
         if (BUILTIN_SKILL_IDS.has(id)) {
             return { content: [{ type: 'text', text: `"${id}" collides with a built-in skill and cannot be created or overwritten.` }], isError: true };
         }
-        const markdown = buildSkillMarkdown({ name, description, instructions, answerTypes, format });
+        const markdown = buildSkillMarkdown({ name, description, instructions, answerTypes, format, verifyCode, sections });
         if (Buffer.byteLength(markdown, 'utf8') > MAX_SKILL_FILE_BYTES) {
             return { content: [{ type: 'text', text: `Skill content is too large (${Buffer.byteLength(markdown, 'utf8')} bytes, max ${MAX_SKILL_FILE_BYTES}).` }], isError: true };
         }

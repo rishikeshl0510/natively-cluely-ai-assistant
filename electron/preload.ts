@@ -2795,6 +2795,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   knowledgeDocDelete: (id: string) => ipcRenderer.invoke('knowledge-doc:delete', id),
   knowledgeDocSetCollection: (id: string, collectionId: string | null) => ipcRenderer.invoke('knowledge-doc:set-collection', id, collectionId),
   knowledgeDocGetStatus: (id: string) => ipcRenderer.invoke('knowledge-doc:get-status', id),
+  knowledgeDocReindexAll: () => ipcRenderer.invoke('knowledge-doc:reindex-all'),
   // Collections (companies/interviews) grouping knowledge docs — same free-tier guarantee.
   knowledgeCollectionCreate: (params: { name: string; interviewerName?: string; contextNotes?: string }) =>
     ipcRenderer.invoke('knowledge-collection:create', params),

@@ -1295,6 +1295,7 @@ export class IntelligenceEngine extends EventEmitter {
      */
     private revealSpeculativeAnswer(finished: SpeculativeAnswer, automatic: boolean, alreadyStreamedLive: boolean = false): void {
         let text = finished.text;
+        const rawTextForVerification = finished.text;
         // A speculative run is never `isCoding` (see runWhatShouldISay), so it
         // gets neither the StreamingSpecStripper nor the live path's
         // stripVerificationSpec — but the PROMPT still asks for the hidden
@@ -1333,6 +1334,44 @@ export class IntelligenceEngine extends EventEmitter {
         const generationId = alreadyStreamedLive ? finished.generationId : ++this.currentGenerationId;
         if (!alreadyStreamedLive) this.automaticGenerationId = automatic ? generationId : null;
         console.log(`[IntelligenceEngine] ${alreadyStreamedLive ? 'Finalizing the live-streamed prefetched answer' : 'Revealing the prefetched answer'} (${text.length} chars, prefetch gen ${finished.generationId} → ${generationId})`);
+        // VERIFIED CODE EXECUTION — the speculative-prefetch blind spot
+        // (2026-10-22): maybeVerifyCoding was only ever called from the
+        // non-speculative branch of runWhatShouldISayInner (isCoding is
+        // forced false during a speculative run — see this method's comment
+        // above). Since the live auto-answer path almost always delivers via
+        // "reusing the prefetched answer" (a speculative run that gets
+        // ADOPTED here, never regenerated), verification never ran on the
+        // dominant live path at all, even with codeVerificationEnabled on.
+        // Uses `generationId` (the just-resolved ADOPTED id, not
+        // finished.generationId, which the prefetch itself was minted
+        // under) — maybeVerifyCoding's own supersession check compares
+        // against `this.currentGenerationId`, which is set to this same
+        // `generationId` by this point, so passing the stale prefetch id
+        // would make every call see itself as immediately superseded.
+        // rawTextForVerification is the pre-strip text captured above,
+        // before stripVerificationSpec removes the hidden
+        // <verification_spec> block verifyCodingAnswer needs to find its
+        // test cases. No skill-level verifyCode override here (the matched
+        // skill isn't threaded onto SpeculativeAnswer) — only the global
+        // flag — so this fixes the "never runs" bug; a skill's explicit
+        // true/false override still applies on the non-speculative call
+        // site in runWhatShouldISayInner.
+        try {
+            if (isCodeVerificationEnabled()) {
+                const verificationCancellationToken = new AbortController();
+                const verifyTrace = new PiLatencyTrace({ source: 'what_to_answer', sessionId: this.currentSessionId ?? undefined });
+                void this.maybeVerifyCoding(
+                    rawTextForVerification,
+                    finished.question,
+                    undefined,
+                    verifyTrace,
+                    generationId,
+                    verificationCancellationToken.signal,
+                );
+            }
+        } catch (err) {
+            console.warn('[IntelligenceEngine] Speculative-reveal code verification failed to start:', err);
+        }
         // Chunked, paced emission (2026-09, "sudden full text popup" — live-
         // reported, and a plausible contributor to the repeated "Maximum
         // update depth exceeded" loop seen in the renderer): this used to
@@ -3146,6 +3185,14 @@ export class IntelligenceEngine extends EventEmitter {
             // PORT, so grounded turns carry real evidence instead of composing a
             // no-evidence disclosure. The port is the shared fail-closed factory
             // — the same one the manual-chat handler uses.
+            // Declared HERE, outside the wtaV3Prompt IIFE below (2026-10-22 live
+            // crash fix: "ReferenceError: _matchedSkillForVerification is not
+            // defined") — it was previously declared with `let` INSIDE that IIFE,
+            // so it genuinely went out of scope by the time the verification/
+            // format-compliance code further down this function tried to read it.
+            // TypeScript did not flag this at compile time; it was a real runtime
+            // scope bug, confirmed live. Assigned (not redeclared) inside the IIFE.
+            let _matchedSkillForVerification: import('./services/SkillsManager').SkillDetails | undefined;
             const wtaV3Prompt = await (async () => {
                 try {
                     const { buildV3Prompt } = require('./context-intelligence/orchestration/engine-bridge');
@@ -3163,6 +3210,9 @@ export class IntelligenceEngine extends EventEmitter {
                     // now an in-memory read; see SkillsManager's skillsCache) and
                     // matchSkillForMessage is a plain string scan.
                     let _skillPromptBlock = '';
+                    // _matchedSkillForVerification is declared OUTSIDE this IIFE
+                    // (see the comment above `const wtaV3Prompt = ...`) — only
+                    // assigned here, via closure.
                     try {
                         // answerType-only routing (2026-09-28, user: "use it as
                         // only signal" / "answertype should be tagged"): this
@@ -3181,6 +3231,7 @@ export class IntelligenceEngine extends EventEmitter {
                             const autoSkill = SkillsManager.getInstance().getSkill(autoMatch.skillId);
                             if (autoSkill) {
                                 _skillPromptBlock = SkillsManager.getInstance().buildPromptBlock(autoSkill);
+                                _matchedSkillForVerification = autoSkill;
                                 console.log(`[IntelligenceEngine] Skill auto-triggered on live turn: ${autoSkill.id} (answerType=${answerPlan.answerType})`);
                             }
                         }
@@ -4181,10 +4232,26 @@ export class IntelligenceEngine extends EventEmitter {
             // partial is strictly better — the user keeps what they were reading,
             // and nothing is invented on their behalf.
             const structureRepairSuppressedByDeadline = liveDeadlineFired && emittedStreamingToken;
+            // A skill with its own `sections` contract is this turn's
+            // AUTHORITATIVE structure (2026-10-22, user: "let's use this
+            // validator instead of that") — validateAnswerStructure only
+            // knows the fixed base 6-heading contract and, finding those
+            // headings "missing" from a correctly skill-structured answer,
+            // would force-fabricate them back in (its own comment above:
+            // "force-injects the six-section template back into a code-only
+            // answer"), destroying the very structure the skill produced.
+            // checkSkillSectionCompliance (wired in further below, next to
+            // the format check) is the validator that actually applies here
+            // instead — it understands the skill's OWN declared headings,
+            // not a fixed set. Stand down this generic repair entirely when
+            // a skill's sections contract governs this turn.
+            const structureRepairSuppressedBySkillSections = Boolean(_matchedSkillForVerification?.sections?.length);
             if (structureRepairSuppressedByDeadline && !structureValidation.ok) {
                 trace.mark('validation_completed', { reason: 'structure_repair_skipped_deadline_truncated' });
+            } else if (structureRepairSuppressedBySkillSections && !structureValidation.ok) {
+                trace.mark('validation_completed', { reason: 'structure_repair_skipped_skill_sections' });
             }
-            if (!structureRepairSuppressedByDeadline && !structureValidation.ok && structureValidation.repaired) {
+            if (!structureRepairSuppressedByDeadline && !structureRepairSuppressedBySkillSections && !structureValidation.ok && structureValidation.repaired) {
                 console.warn('[IntelligenceEngine] Repaired answer structure', {
                     answerType: answerPlan.answerType,
                     missingSections: structureValidation.missingSections,
@@ -5514,7 +5581,12 @@ export class IntelligenceEngine extends EventEmitter {
             // awaited, so the user sees the answer with zero added latency. On
             // pass → 'code_verified' badge; on a re-verified fix → 'code_correction'
             // new message. Fire-and-forget; failures never affect this return.
-            if (isCoding && isCodeVerificationEnabled()) {
+            // Skill's own verifyCode (true/false) wins when the matched skill
+            // declares one; otherwise the global setting decides, exactly as
+            // before this field existed (2026-10-22, "wire that code
+            // verification as a skill so that we can have control over it").
+            const verifyEnabledForTurn = _matchedSkillForVerification?.verifyCode ?? isCodeVerificationEnabled();
+            if (isCoding && verifyEnabledForTurn) {
                 const verificationCancellationToken = new AbortController();
                 this.whatToAnswerBackgroundCancellationTokens.add(verificationCancellationToken);
                 void this.maybeVerifyCoding(
@@ -5527,6 +5599,34 @@ export class IntelligenceEngine extends EventEmitter {
                 ).finally(() => {
                     this.whatToAnswerBackgroundCancellationTokens.delete(verificationCancellationToken);
                 });
+            }
+
+            // SKILL FORMAT COMPLIANCE (background, log-only — never alters the
+            // answer). Closes the observability gap behind "is the model
+            // actually following the skill's declared shape, or silently
+            // falling back to the generic output_contract" (2026-10-22): a
+            // matched/injected skill proved nothing about what the OUTPUT text
+            // actually looked like. Pure text check, zero latency, so it runs
+            // inline rather than as a background task.
+            if (_matchedSkillForVerification?.format || _matchedSkillForVerification?.sections?.length) {
+                try {
+                    const { checkSkillFormatCompliance, checkSkillSectionCompliance } = require('./services/skills/formatCompliance') as typeof import('./services/skills/formatCompliance');
+                    const result = checkSkillFormatCompliance(fullAnswer, _matchedSkillForVerification.format);
+                    if (!result.compliant) {
+                        console.warn(`[IntelligenceEngine] skill_format_violation: skill=${_matchedSkillForVerification.id} format=${_matchedSkillForVerification.format} reason=${result.reason}`);
+                        trace.mark('skill_format_violation' as any, { skillId: _matchedSkillForVerification.id, format: _matchedSkillForVerification.format, reason: result.reason });
+                    }
+                    // Generalized heading contract (2026-10-22, "the way the
+                    // answer planner has for the coding, can we do for any
+                    // skill" — see SkillsManager.ts's `sections` field).
+                    const sectionResult = checkSkillSectionCompliance(fullAnswer, _matchedSkillForVerification.sections);
+                    if (!sectionResult.compliant) {
+                        console.warn(`[IntelligenceEngine] skill_section_violation: skill=${_matchedSkillForVerification.id} sections=${_matchedSkillForVerification.sections?.join('|')} reason=${sectionResult.reason}`);
+                        trace.mark('skill_section_violation' as any, { skillId: _matchedSkillForVerification.id, sections: _matchedSkillForVerification.sections, reason: sectionResult.reason });
+                    }
+                } catch (err) {
+                    console.warn('[IntelligenceEngine] Skill format/section compliance check failed (non-fatal):', err);
+                }
             }
 
             trace.mark('ui_render_completed', { chars: fullAnswer.length });

@@ -125,6 +125,11 @@ export interface ScreenUnderstandingResult {
   attempts: VisionFallbackResult['attempts'];
   visibleSummary?: string;
   extractedText?: string;
+  /** Markdown recreation of a flow/workflow/diagram's NODE STRUCTURE (steps,
+   *  connections, branches) when the screen shows one — extractedText alone
+   *  only captures the words inside each box, not the shape between them.
+   *  Undefined/empty when nothing on screen is diagram-shaped. */
+  diagramStructure?: string;
   codeBlocks?: string[];
   tables?: Array<{ title?: string; rows: string[][]; markdown?: string }>;
   errors?: string[];
@@ -453,6 +458,7 @@ export class ScreenUnderstandingService {
   private extractStructured(rawOutput: string): {
     visibleSummary: string;
     extractedText: string;
+    diagramStructure?: string;
     codeBlocks: string[];
     tables: Array<{ rows: string[][]; markdown?: string }>;
     errors: string[];
@@ -474,6 +480,7 @@ export class ScreenUnderstandingService {
         return {
           visibleSummary: typeof parsed.visibleSummary === 'string' ? parsed.visibleSummary : '',
           extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText : (typeof parsed.visibleSummary === 'string' ? parsed.visibleSummary : ''),
+          diagramStructure: typeof parsed.diagramStructure === 'string' && parsed.diagramStructure.trim() ? parsed.diagramStructure.trim() : undefined,
           codeBlocks: Array.isArray(parsed.codeBlocks) ? parsed.codeBlocks.filter((c: any) => typeof c === 'string') : this.extractCodeBlocks(trimmed),
           tables: Array.isArray(parsed.tables) ? parsed.tables : [],
           errors: Array.isArray(parsed.errors) ? parsed.errors.filter((e: any) => typeof e === 'string') : [],
@@ -566,7 +573,15 @@ export class ScreenUnderstandingService {
         : 'vision_extract';
 
     const visibleSummary = structured.visibleSummary || structured.extractedText;
-    const extractedText = structured.extractedText || visibleSummary;
+    const baseExtractedText = structured.extractedText || visibleSummary;
+    // Folded into extractedText (not left as a sibling field only) so every
+    // EXISTING consumer of extractedText — RAG chunking (screen-retrieval-port.ts),
+    // PromptAssembler.buildScreenContextBlock, the live-screen-description
+    // display — picks up the diagram's structure automatically, with no
+    // separate plumbing needed at each call site.
+    const extractedText = structured.diagramStructure
+      ? `${baseExtractedText}\n\n[Diagram/flow structure]\n${structured.diagramStructure}`
+      : baseExtractedText;
 
     return {
       status: 'available',
@@ -577,6 +592,7 @@ export class ScreenUnderstandingService {
       attempts: fallback.attempts,
       visibleSummary,
       extractedText,
+      diagramStructure: structured.diagramStructure,
       codeBlocks: structured.codeBlocks,
       tables: structured.tables,
       errors: structured.errors,

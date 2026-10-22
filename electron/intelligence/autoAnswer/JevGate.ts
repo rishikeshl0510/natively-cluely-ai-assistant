@@ -72,6 +72,26 @@ const MIN_CONFIDENCE = 0.85;
  *  this almost never cleared the bar and silently always fell back to the
  *  keyword matcher (confirmed live: 0% non-null over an extended test run). */
 const ANSWER_TYPE_MIN_CONFIDENCE = 0.55;
+/** new_info sat on the shared 0.85 bar and was observed live (2026-10-22)
+ *  returning null on every single call once continuation=continuation —
+ *  the exact same "threshold calibrated for a 3-way choice reused for a
+ *  harder judgment" bug as ANSWER_TYPE_MIN_CONFIDENCE above. Unlike
+ *  turn_state/continuation (clear-cut categorical calls), "did this add
+ *  ANY new detail, however small" is a genuinely harder, fuzzier binary
+ *  judgment — Jev is rarely 85%+ sure either way on it. Lowered so the
+ *  skip-regeneration guard this result gates (SimpleAutoAnswer.ts) can
+ *  actually fire instead of silently never triggering. */
+const NEW_INFO_MIN_CONFIDENCE = 0.55;
+/** ASYMMETRIC on top of the lowered bar above (2026-10-22, user: "if we
+ *  lower [the threshold]... sometime we may need answer for new info, but
+ *  would it still fetch it right" — a fair worry: a looser bar also makes
+ *  it easier to land on a WRONG "no" in a genuinely ambiguous case, and a
+ *  wrong "no" here means a real answer silently never gets generated.
+ *  Fixed by requiring MORE confidence specifically to accept "no" (skip
+ *  regenerating) than to accept "yes" (regenerate) — an uncertain call
+ *  defaults toward the cheap mistake (an unnecessary regen) rather than the
+ *  costly one (withholding an answer the user actually needed). */
+const NEW_INFO_NO_MIN_CONFIDENCE = 0.8;
 
 export type JevTurnState = 'complete_question' | 'incomplete_question' | 'not_answerable';
 const TURN_STATES: readonly JevTurnState[] = ['complete_question', 'incomplete_question', 'not_answerable'];
@@ -89,6 +109,21 @@ export interface JevGateResult {
     turnState: JevTurnState | null;
     /** Only meaningful when `lastAnsweredText` was supplied; null otherwise or when unsure. */
     continuation: 'new' | 'continuation' | null;
+    /**
+     * Only meaningful when `continuation === 'continuation'` — does the
+     * speech add ANY new detail at all (however small) beyond what was
+     * already answered, or is it pure restatement/rambling on the same
+     * point? (2026-10-22, user: "if the answer is already given... it
+     * should not let overwrite" for a pure rehash, but "that new can be
+     * even new small, it doesn't have to be a proper new [question]" — the
+     * bar for regenerating is deliberately low, so this is a SEPARATE
+     * question from `continuation` itself rather than folded into it: a
+     * continuation can still carry new information worth incorporating.
+     * null = unavailable/unsure — callers should treat null as "assume
+     * there IS something new" (regenerate), never as "assume nothing new"
+     * (skip), so an unreachable Jev never silently swallows a real answer.
+     */
+    hasNewInfo: boolean | null;
     latencyMs: number;
 }
 
@@ -133,7 +168,7 @@ interface RawSystemOneResponse {
     answers?: Record<string, RawChoiceAnswer>;
 }
 
-const NULL_RESULT = (latencyMs: number): JevGateResult => ({ turnState: null, continuation: null, latencyMs });
+const NULL_RESULT = (latencyMs: number): JevGateResult => ({ turnState: null, continuation: null, hasNewInfo: null, latencyMs });
 
 /** The winning choice, but ONLY when Jev's own confidence clears the bar — otherwise null, never a guess. */
 function confidentChoice(answer: RawChoiceAnswer | undefined, allowed: readonly string[], minConfidence: number = MIN_CONFIDENCE): string | null {
@@ -212,6 +247,11 @@ export async function jevGate(params: JevGateParams): Promise<JevGateResult> {
             instructions: 'Compared to the last question already answered, is the most recent interviewer speech continuing/elaborating on that SAME question, or asking something NEW and different?',
             criteria: { continuation: 'continuing or elaborating on the same question already answered', new_question: 'a new, different question' },
         };
+        questions.new_info = {
+            type: 'choice',
+            instructions: 'Set this question aside from `continuation` above. Compared to the answer already given, does the most recent speech add ANY detail at all, however small — a new fact, a correction, a different angle, a follow-up specific — that is not already covered by that answer? Or is it pure restatement/rambling/filler that says nothing the existing answer does not already cover? The bar for "yes" is deliberately low: even one small new detail counts.',
+            criteria: { yes: 'adds at least one new detail, however small, beyond what the existing answer already covers', no: 'pure restatement, filler, or rambling — nothing the existing answer does not already say' },
+        };
     }
 
     let raw: RawSystemOneResponse | null = null;
@@ -225,10 +265,21 @@ export async function jevGate(params: JevGateParams): Promise<JevGateResult> {
 
     const tsChoice = confidentChoice(raw.answers.turn_state, TURN_STATES);
     const contChoice = lastAnsweredText ? confidentChoice(raw.answers.continuation, ['continuation', 'new_question']) : null;
+    // Asymmetric thresholds, not a plain confidentChoice() call — see
+    // NEW_INFO_NO_MIN_CONFIDENCE's comment: "yes" (regenerate) clears at the
+    // lowered bar, "no" (skip) needs the stricter one.
+    const newInfoAnswer = lastAnsweredText ? raw.answers.new_info : undefined;
+    const newInfoRawChoice = newInfoAnswer?.choice === 'yes' || newInfoAnswer?.choice === 'no' ? newInfoAnswer.choice : null;
+    const newInfoConfidence = typeof newInfoAnswer?.confidence === 'number' ? newInfoAnswer.confidence : 0;
+    const newInfoChoice =
+        newInfoRawChoice === 'yes' && newInfoConfidence >= NEW_INFO_MIN_CONFIDENCE ? 'yes'
+        : newInfoRawChoice === 'no' && newInfoConfidence >= NEW_INFO_NO_MIN_CONFIDENCE ? 'no'
+        : null;
 
     return {
         turnState: tsChoice as JevTurnState | null,
         continuation: contChoice === null ? null : (contChoice === 'continuation' ? 'continuation' : 'new'),
+        hasNewInfo: newInfoChoice === null ? null : newInfoChoice === 'yes',
         latencyMs,
     };
 }
