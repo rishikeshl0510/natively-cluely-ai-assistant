@@ -1,0 +1,97 @@
+name: Build Windows (unsigned, fork-safe)
+
+# Produces an UNSIGNED Windows build (NSIS installer + portable exe, x64).
+#
+# Fork-safe by design: the private `premium` submodule
+# (Natively-AI-assistant/natively-premium) is never fetched — a personal fork
+# has no credential for it. Instead this uses the same NATIVELY_CORE_SMOKE=1
+# build path that `npm start` (app:dev:core-smoke) uses by default for every
+# contributor without premium access: scripts/build-electron.js externals the
+# premium require() calls at bundle time instead of trying to resolve them.
+# Everything except premium-only features (e.g. company research) works.
+#
+# This does NOT code-sign the installer — package.json's "win" config has no
+# signing identity configured, so electron-builder produces an unsigned exe.
+# Windows SmartScreen will warn on first run of a fresh download; that's
+# expected for an unsigned build and not a workflow bug.
+#
+# Mirrors build-macos-unsigned.yml's structure and reasoning; see that file
+# for the fork-safety and --publish rationale this workflow shares.
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-unsigned:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        # Deliberately NOT submodules:true — this build needs neither the
+        # private `premium` nor `natively-api` gitlinks (see header comment).
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust (native module)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      # Caches ~/.cargo/registry + native-module/target, keyed on Cargo.lock.
+      # Mirrors the macOS workflow's cache — the native module (cpal, objc2
+      # equivalents, rubato, webrtc-vad, reqwest, ...) is the slowest part of
+      # this workflow from a cold cache.
+      - name: Cache Rust build (native-module)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native-module -> target
+          shared-key: native-module-windows
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build renderer
+        run: npm run build
+
+      - name: Typecheck Electron main process
+        run: npm run typecheck:electron
+
+      - name: Build Electron main process (fork-safe, no premium)
+        run: npm run build:electron:core-smoke
+
+      - name: Build native module (Windows x64)
+        run: npm run build:native
+
+      - name: Ensure sqlite-vec platform package
+        run: node scripts/ensure-sqlite-vec.js
+
+      - name: Verify packaged local fallback assets (source mode)
+        run: npm run verify:packaged-local-assets
+
+      # package.json's "win" config has no signing identity, so this is an
+      # unsigned installer + portable exe by default — no CSC_* env needed.
+      # --publish never: electron-builder auto-detects CI and otherwise tries
+      # to IMPLICITLY publish to a GitHub Release, which fails hard without a
+      # GH_TOKEN. This workflow uploads via actions/upload-artifact instead
+      # (same reasoning as build-macos-unsigned.yml).
+      - name: Package app (unsigned)
+        run: node scripts/package-app.js --win nsis portable --publish never
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: natively-windows-unsigned
+          path: |
+            release/*.exe
+          if-no-files-found: error
