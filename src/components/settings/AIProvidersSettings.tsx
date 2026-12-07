@@ -4648,9 +4648,10 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
 
                 <div className="aip-card p-5 space-y-4">
                     <div>
-                        <label className="block aip-label mb-1">{t('OpenRouter API Key')}</label>
+                        <label htmlFor="openrouter-api-key" className="block aip-label mb-1">{t('OpenRouter API Key')}</label>
                         <div className="flex gap-2">
                             <input
+                                id="openrouter-api-key"
                                 type="password"
                                 value={openRouterApiKey}
                                 onChange={(e) => { setOpenRouterApiKeyState(e.target.value); setOpenRouterKeySaved(false); }}
