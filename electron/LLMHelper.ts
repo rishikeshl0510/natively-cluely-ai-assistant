@@ -8877,7 +8877,20 @@ let isMultimodal = !!(imagePaths?.length);
       this.currentModelId === GEMINI_PRO_MODEL ? 2 :
       this.currentModelId === GEMINI_FLASH_MODEL ? 1 :
       0;
-    const providers = ladder.slice(startIndex);
+    // Always keep `gemini_flash` reachable as a fallback (2026-12-07, user:
+    // "it should fail back to flash gemini flash") — pinning to only the
+    // selected rung left a user on Pro or Lite with ZERO fallback when that
+    // single rung failed (no other rung to try at all). gemini-3.1-pro-preview
+    // is excluded as a *forward* hop (it was 503ing), but when Pro itself is
+    // the selected/starting rung, falling BACK to Flash is still a real
+    // fallback path, not a forward hop into the broken rung — so it's listed
+    // explicitly here rather than via `ladder.slice`.
+    // lite  -> [lite, flash]           (forward through flash, pro excluded)
+    // flash -> [flash]                 (already the fallback target)
+    // pro   -> [pro, flash]            (back off to flash on failure)
+    const providers = startIndex === 2
+      ? [ladder[2], ladder[1]]
+      : ladder.slice(startIndex, 2);
 
     // All rungs share ONE Gemini API key. A permanent key-level failure (expired
     // / invalid key, no credits, billing, 401/403) on one rung means every other
@@ -8885,7 +8898,26 @@ let isMultimodal = !!(imagePaths?.length);
     // let the caller fall through to a DIFFERENT provider, instead of burning
     // latency on two more doomed calls. Transient errors (429 rate, 503 overload,
     // timeout, 5xx) still walk lite→flash→pro normally.
-    const cfg: VisionFallbackConfig = { ...DEFAULT_TEXT_FALLBACK_CONFIG, stopChainOnError: isPermanentKeyError };
+    // ttftTimeoutMs raised from DEFAULT_TEXT_FALLBACK_CONFIG's 2_500 to 7_000,
+    // and maxAttempts dropped 2 -> 1 (2026-12-07, user: "I need it in the
+    // same speed and level" — don't slow down the fast/normal case, just
+    // stop killing slow-but-successful attempts early). Live evidence this
+    // same session: Flash-Lite calls that succeeded (ScreenUnderstanding
+    // vision chain, meeting summaries) took 6-9s under current Gemini
+    // congestion, while this cascade's old 2.5s TTFT x 2 attempts = 5s total
+    // was failing them before they ever landed a token. A HIGHER ceiling
+    // never slows down an already-fast response (it still returns the
+    // instant a token arrives) — it only stops a doomed-too-early failure.
+    // maxAttempts: 1 because the ladder is pinned to ONE rung right now (see
+    // above) and 2x7s would exceed the 8s outer `firstUsefulBudgetMs` anyway.
+    // Revert to the spread default once Gemini's congestion clears and/or
+    // the ladder is restored to multiple rungs.
+    const cfg: VisionFallbackConfig = {
+      ...DEFAULT_TEXT_FALLBACK_CONFIG,
+      stopChainOnError: isPermanentKeyError,
+      ttftTimeoutMs: 7_000,
+      maxAttempts: 1,
+    };
 
     const ordered = orderTextByHealth(providers, this.textHealth, Date.now());
     yield* runStreamingTextFallback(ordered, this.textHealth, cfg, {}, abortSignal);
