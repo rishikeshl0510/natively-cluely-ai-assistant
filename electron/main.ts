@@ -3690,7 +3690,37 @@ export class AppState {
     // implied a recovery state from the get-go.
     let _lastState: 'connected' | 'reconnecting' | 'failed' | 'awaiting-audio' = 'awaiting-audio';
 
-    stt.on('error', (err: Error) => {
+    stt.on('error', (rawErr: Error | string | Record<string, unknown>) => {
+      // Providers don't all emit a proper Error — ElevenLabsStreamingSTT's
+      // server-error branch (e.g. quota_exceeded) emits the raw string from
+      // the server payload (msg.error), not an Error instance. err.message
+      // on a string is undefined, and undefined.toLowerCase() below used to
+      // throw synchronously back through this listener into the emitter's
+      // try/catch, surfacing as a cryptic "Failed to parse message" instead
+      // of the actual quota/auth error. Normalize to an Error-shaped object
+      // up front so every access below is safe regardless of provider.
+      //
+      // auth_error specifically (2026-12-07 incident) emits the raw parsed
+      // JSON frame — { message_type: 'auth_error', error: '...' } — which is
+      // neither a string nor an Error, so the ternary below used to leave it
+      // as a plain object with no .message, and err.message.toLowerCase()
+      // crashed the SAME way the string case above was fixed for. Cover both:
+      // a string becomes `new Error(string)`; a non-Error object is read for
+      // .message or .error (ElevenLabs' own field name) before falling back
+      // to a JSON dump so nothing here can throw regardless of provider shape.
+      let err: Error;
+      if (rawErr instanceof Error) {
+        err = rawErr;
+      } else if (typeof rawErr === 'string') {
+        err = new Error(rawErr);
+      } else {
+        const text = typeof rawErr?.message === 'string'
+          ? rawErr.message
+          : typeof rawErr?.error === 'string'
+            ? rawErr.error
+            : safeJsonForLog(rawErr);
+        err = new Error(text);
+      }
       // Google streamingRecognize's 10s silence timeout closes the stream
       // with gRPC code 11 ("Audio Timeout Error"). GoogleSTT already
       // swallows this case before it reaches us, but other providers may
@@ -3722,6 +3752,9 @@ export class AppState {
         || err.message.toLowerCase().includes('auth_timeout')
         || err.message.toLowerCase().includes('invalid_key')
         || err.message.toLowerCase().includes('invalid api')
+        // ElevenLabs' literal auth_error text is "You must be authenticated..."
+        // (past participle) — 'authentication' alone (below) never matches it.
+        || err.message.toLowerCase().includes('must be authenticated')
         || err.message.toLowerCase().includes('authentication');
 
       const isQuotaError = err.message.toLowerCase().includes('transcription_quota_exceeded')

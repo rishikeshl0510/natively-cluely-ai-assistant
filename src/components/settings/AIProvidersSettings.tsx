@@ -2322,6 +2322,15 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
     const [testStatus, setTestStatus] = useState<Record<string, 'idle' | 'testing' | 'success' | 'error'>>({});
     const [testError, setTestError] = useState<Record<string, string>>({});
 
+    // --- OpenRouter (live catalog → synthesized Custom Provider per pick) ---
+    const [openRouterApiKey, setOpenRouterApiKeyState] = useState('');
+    const [openRouterKeySaved, setOpenRouterKeySaved] = useState(false);
+    const [openRouterModels, setOpenRouterModels] = useState<{ id: string; name: string; promptPrice: number; contextLength: number }[]>([]);
+    const [openRouterLoading, setOpenRouterLoading] = useState(false);
+    const [openRouterError, setOpenRouterError] = useState<string | null>(null);
+    const [openRouterSearch, setOpenRouterSearch] = useState('');
+    const [openRouterAddingId, setOpenRouterAddingId] = useState<string | null>(null);
+
     // --- Custom Providers ---
     const [customProviders, setCustomProviders] = useState<CustomProvider[]>([]);
     const [isEditingCustom, setIsEditingCustom] = useState(false);
@@ -2558,6 +2567,13 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
                 const custom = await window.electronAPI?.getCustomProviders();
                 if (custom) {
                     setCustomProviders(custom);
+                }
+
+                // @ts-ignore
+                const orKey = await window.electronAPI?.getOpenRouterApiKey?.();
+                if (orKey?.key) {
+                    setOpenRouterApiKeyState(orKey.key);
+                    setOpenRouterKeySaved(true);
                 }
 
                 // Load persisted default model
@@ -3488,6 +3504,81 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
             setTestError(prev => ({ ...prev, [provider]: e.message || t('Connection failed') }));
         }
     };
+
+    // --- OpenRouter Handlers ---
+
+    const handleSaveOpenRouterKey = async () => {
+        try {
+            // @ts-ignore
+            const result = await window.electronAPI?.setOpenRouterApiKey?.(openRouterApiKey);
+            if (result?.success) {
+                setOpenRouterKeySaved(true);
+                setOpenRouterError(null);
+            } else {
+                setOpenRouterError(result?.error || t('Failed to save key.'));
+            }
+        } catch (e: any) {
+            setOpenRouterError(e.message);
+        }
+    };
+
+    const handleLoadOpenRouterModels = async () => {
+        setOpenRouterLoading(true);
+        setOpenRouterError(null);
+        try {
+            // @ts-ignore
+            const result = await window.electronAPI?.listOpenRouterModels?.();
+            if (result?.success) {
+                setOpenRouterModels(result.models || []);
+            } else {
+                setOpenRouterError(result?.error || t('Failed to load OpenRouter models.'));
+            }
+        } catch (e: any) {
+            setOpenRouterError(e.message);
+        } finally {
+            setOpenRouterLoading(false);
+        }
+    };
+
+    const handleAddOpenRouterModel = async (model: { id: string; name: string }) => {
+        if (!openRouterApiKey.trim()) {
+            setOpenRouterError(t('Add your OpenRouter API key first.'));
+            return;
+        }
+        setOpenRouterAddingId(model.id);
+        setOpenRouterError(null);
+        try {
+            const providerId = `openrouter:${model.id}`;
+            const curlCommand = `curl https://openrouter.ai/api/v1/chat/completions -H "Authorization: Bearer ${openRouterApiKey.trim()}" -H "Content-Type: application/json" -d '{"model":"${model.id}","messages":[{"role":"user","content":"{{TEXT}}"}]}'`;
+            const newProvider: CustomProvider = {
+                id: providerId,
+                name: `OpenRouter: ${model.name}`,
+                curlCommand,
+                responsePath: 'choices[0].message.content',
+            };
+            // @ts-ignore
+            const result = await window.electronAPI.saveCustomProvider(newProvider);
+            if (result.success) {
+                // @ts-ignore
+                const updated = await window.electronAPI.getCustomProviders();
+                setCustomProviders(updated);
+            } else {
+                setOpenRouterError(result.error ?? t('Failed to add model.'));
+            }
+        } catch (e: any) {
+            setOpenRouterError(e.message);
+        } finally {
+            setOpenRouterAddingId(null);
+        }
+    };
+
+    const isOpenRouterModelAdded = (modelId: string) => customProviders.some(p => p.id === `openrouter:${modelId}`);
+
+    const filteredOpenRouterModels = openRouterSearch.trim()
+        ? openRouterModels.filter(m =>
+            m.id.toLowerCase().includes(openRouterSearch.toLowerCase())
+            || m.name.toLowerCase().includes(openRouterSearch.toLowerCase()))
+        : openRouterModels;
 
     // --- Custom Provider Handlers ---
 
@@ -4543,6 +4634,98 @@ export const AIProvidersSettings: React.FC<AIProvidersSettingsProps> = ({
                             </div>
                         </div>
                     )}
+                </div>
+            </div>
+
+            {/* OpenRouter */}
+            <div className="space-y-5">
+                <div className="mb-2">
+                    <h3 className="text-sm font-bold aip-hero mb-1">{t('OpenRouter')}</h3>
+                    <p className="text-xs aip-muted">
+                        {t('Pick any model from OpenRouter\'s live catalog. Each pick is added below as a Custom Provider you select manually — it is never auto-inserted into the answer/judge fallback chain.')}
+                    </p>
+                </div>
+
+                <div className="aip-card p-5 space-y-4">
+                    <div>
+                        <label className="block aip-label mb-1">{t('OpenRouter API Key')}</label>
+                        <div className="flex gap-2">
+                            <input
+                                type="password"
+                                value={openRouterApiKey}
+                                onChange={(e) => { setOpenRouterApiKeyState(e.target.value); setOpenRouterKeySaved(false); }}
+                                placeholder={t('sk-or-v1-...')}
+                                className="aip-input flex-1"
+                                data-mono="true"
+                            />
+                            <button onClick={handleSaveOpenRouterKey} className="aip-btn" data-variant="accent">
+                                <Save size={14} strokeWidth={1.75} /> {t('Save')}
+                            </button>
+                        </div>
+                        {openRouterKeySaved && (
+                            <p className="text-[10px] aip-muted mt-1">{t('Key saved.')}</p>
+                        )}
+                    </div>
+
+                    <div>
+                        <div className="flex items-center gap-2 mb-2">
+                            <input
+                                type="text"
+                                value={openRouterSearch}
+                                onChange={(e) => setOpenRouterSearch(e.target.value)}
+                                placeholder={t('Search OpenRouter models (e.g. gpt-4o-mini, gemini, claude)')}
+                                className="aip-input flex-1"
+                            />
+                            <button
+                                onClick={handleLoadOpenRouterModels}
+                                className="aip-btn"
+                                disabled={openRouterLoading}
+                            >
+                                {openRouterLoading ? t('Loading...') : (openRouterModels.length > 0 ? t('Refresh') : t('Load Catalog'))}
+                            </button>
+                        </div>
+
+                        {openRouterError && (
+                            <div
+                                className="flex items-start gap-2 p-3 rounded-lg text-xs aip-danger-fg mb-2"
+                                style={{ background: 'var(--aip-danger-bg)', border: '1px solid var(--aip-danger-border)' }}
+                            >
+                                <AlertCircle size={14} strokeWidth={1.75} className="shrink-0 mt-0.5" />
+                                <span>{openRouterError}</span>
+                            </div>
+                        )}
+
+                        {openRouterModels.length > 0 && (
+                            <>
+                                <p className="text-[10px] aip-muted mb-2">
+                                    {filteredOpenRouterModels.length} {t('models, sorted cheapest/fastest-tier first.')}
+                                </p>
+                                <div className="aip-well max-h-64 overflow-y-auto divide-y" style={{ borderColor: 'var(--aip-divider)' }}>
+                                    {filteredOpenRouterModels.slice(0, 200).map((m) => {
+                                        const added = isOpenRouterModelAdded(m.id);
+                                        return (
+                                            <div key={m.id} className="flex items-center justify-between gap-3 px-3 py-2">
+                                                <div className="min-w-0">
+                                                    <p className="text-xs font-medium truncate">{m.name}</p>
+                                                    <p className="aip-mono aip-muted truncate text-[10px]">{m.id}</p>
+                                                </div>
+                                                <button
+                                                    onClick={() => handleAddOpenRouterModel(m)}
+                                                    disabled={added || openRouterAddingId === m.id}
+                                                    className="aip-btn shrink-0"
+                                                    data-variant={added ? 'ghost' : 'accent'}
+                                                    data-icon="true"
+                                                    title={added ? t('Already added') : t('Add')}
+                                                >
+                                                    {added ? <Check size={14} strokeWidth={1.75} /> : (openRouterAddingId === m.id ? t('...') : <Plus size={14} strokeWidth={1.75} />)}
+                                                </button>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            </>
+                        )}
+                    </div>
                 </div>
             </div>
 

@@ -449,6 +449,12 @@ export class ElevenLabsStreamingSTT extends EventEmitter {
         console.log(`${this.tag()} Connecting`, { hasApiKey: Boolean(this.apiKey) });
 
         // raw WebSocket URL with parameters
+        // Reverted to scribe_v2_realtime (2026-12-07): scribe_v3_live rejects this
+        // account's key with a hard auth_error ("You must be authenticated to use
+        // this endpoint") on every connection attempt — confirmed live, 10/10
+        // reconnect attempts, v3_live not yet enabled for this key/plan. v2_realtime
+        // is the model that was actually working earlier today; revert until v3
+        // access is confirmed enabled on the ElevenLabs dashboard for this key.
         let url = `${ELEVENLABS_WS_URL}?model_id=scribe_v2_realtime&include_timestamps=true&sample_rate=${this.targetSampleRate}`;
 
         // Always enable language detection metadata; only pin to a specific code when one is set
@@ -493,11 +499,21 @@ export class ElevenLabsStreamingSTT extends EventEmitter {
                 return;
             }
             this.isConnecting = false;
-            this.reconnectAttempts = 0;
             console.log(`${this.tag()} Connected`);
 
             // Note: ElevenLabs requires waiting for 'session_started' before sending audio.
             // Buffer flush happens in the 'session_started' message handler below.
+            // reconnectAttempts is intentionally NOT reset here (see session_started
+            // case below) — a server-side rejection (e.g. "too many concurrent
+            // requests") still completes the WS open handshake before the server
+            // sends its error and closes with code=1000. Resetting the counter at
+            // open, before that rejection message even arrives, made every single
+            // rejected attempt look like a fresh first-ever connection to
+            // scheduleReconnect's isRoutineRecycle check (closeCode===1000 &&
+            // reconnectAttempts===0) — so a concurrency-limit rejection retried in
+            // 150ms with no backoff, forever, hammering the same 6-connection cap
+            // it had just been rejected for (confirmed live: 2000+ connect attempts
+            // in one session, quota never freeing up).
         });
 
         this.ws.on('message', (data: WebSocket.RawData) => {
@@ -517,6 +533,11 @@ export class ElevenLabsStreamingSTT extends EventEmitter {
                     case 'session_started':
                         console.log(`${this.tag()} Session started:`, msg.config);
                         this.isSessionReady = true;
+                        // Reset here, not on ws 'open' — this is the first point that
+                        // proves the server actually accepted the connection (not just
+                        // the TCP/HTTP handshake) rather than opening it and then
+                        // rejecting it for e.g. the concurrent-connection cap.
+                        this.reconnectAttempts = 0;
                         this.flushBufferAsync();
                         break;
 

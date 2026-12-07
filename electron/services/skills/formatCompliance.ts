@@ -18,7 +18,7 @@
 // `skill_format_violation` telemetry event when the text doesn't match the
 // declared shape, so a mismatch is finally visible in the logs on its own.
 
-import type { SkillAnswerFormat } from '../SkillsManager';
+import type { SkillAnswerFormat, SkillLengthGuidance } from '../SkillsManager';
 
 export interface FormatComplianceResult {
   compliant: boolean;
@@ -89,5 +89,37 @@ export function checkSkillSectionCompliance(text: string, sections: string[] | u
       return { compliant: false, reason: `out_of_order:${sections[i - 1]}>${sections[i]}` };
     }
   }
+  return { compliant: true };
+}
+
+/**
+ * Soft length check against a skill's declared `lengthGuidance.default`
+ * (2026-10-22 — see SkillsManager.ts's SkillLengthGuidance doc comment).
+ * Deliberately checks ONLY `default`, not `short`/`followUp`: this module
+ * has no reliable local signal for which situation actually applied to a
+ * given turn (that's a judgment call the live prompt makes, not something
+ * derivable from the generated text alone), so holding every answer to the
+ * `default` range would produce false positives on legitimately short or
+ * follow-up answers. Only an EXTREME deviation from `default` (under half
+ * the minimum, or over 1.6x the maximum) is flagged — a loose tripwire for
+ * "the model ignored length guidance entirely", not a strict band.
+ * Non-numeric guidance (e.g. "2-3 sentences") is accepted by buildPromptBlock
+ * but can't be checked here — returns compliant in that case.
+ */
+export function checkSkillLengthCompliance(text: string, lengthGuidance: SkillLengthGuidance | undefined): FormatComplianceResult {
+  const range = lengthGuidance?.default?.match(/(\d+)\s*-\s*(\d+)/);
+  if (!range) return { compliant: true }; // no declared default, or not a numeric range — nothing to check
+
+  const trimmed = text.trim();
+  if (!trimmed) return { compliant: true }; // nothing generated — a separate failure mode
+
+  const min = Number(range[1]);
+  const max = Number(range[2]);
+  const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+  const floor = Math.floor(min * 0.5);
+  const ceiling = Math.ceil(max * 1.6);
+
+  if (wordCount < floor) return { compliant: false, reason: `too_short:${wordCount}<${floor}` };
+  if (wordCount > ceiling) return { compliant: false, reason: `too_long:${wordCount}>${ceiling}` };
   return { compliant: true };
 }

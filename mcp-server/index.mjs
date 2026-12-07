@@ -156,7 +156,7 @@ const ANSWER_TYPES = [
 
 const SKILL_FORMATS = ['bullets', 'numbered', 'steps', 'paragraph'];
 
-function buildSkillMarkdown({ name, description, instructions, answerTypes, format, verifyCode, sections }) {
+function buildSkillMarkdown({ name, description, instructions, answerTypes, format, verifyCode, sections, lengthGuidance }) {
     // YAML frontmatter — a bare `key: value` line is enough for the app's
     // parser (parseSkillMarkdown in SkillsManager.ts); no need for a full
     // YAML library. Escaping: wrap in double quotes and escape embedded
@@ -171,7 +171,12 @@ function buildSkillMarkdown({ name, description, instructions, answerTypes, form
     const formatLine = format ? `format: ${format}\n` : '';
     const verifyCodeLine = typeof verifyCode === 'boolean' ? `verifyCode: ${verifyCode}\n` : '';
     const sectionsLine = sections?.length ? `sections: ${sections.join(', ')}\n` : '';
-    return `---\nname: ${yamlValue(name)}\ndescription: ${yamlValue(description)}\n${answerTypesLine}${formatLine}${verifyCodeLine}${sectionsLine}---\n\n${String(instructions).trim()}\n`;
+    const lengthGuidanceParts = [];
+    if (lengthGuidance?.default) lengthGuidanceParts.push(`default=${lengthGuidance.default}`);
+    if (lengthGuidance?.short) lengthGuidanceParts.push(`short=${lengthGuidance.short}`);
+    if (lengthGuidance?.followUp) lengthGuidanceParts.push(`follow_up=${lengthGuidance.followUp}`);
+    const lengthGuidanceLine = lengthGuidanceParts.length ? `lengthGuidance: ${lengthGuidanceParts.join(', ')}\n` : '';
+    return `---\nname: ${yamlValue(name)}\ndescription: ${yamlValue(description)}\n${answerTypesLine}${formatLine}${verifyCodeLine}${sectionsLine}${lengthGuidanceLine}---\n\n${String(instructions).trim()}\n`;
 }
 
 function findCollectionByName(name) {
@@ -202,15 +207,20 @@ server.tool(
         format: z.enum(SKILL_FORMATS).optional().describe(`Optional declared answer SHAPE, so different skills visibly LOOK different when answered on the live overlay (which renders markdown) — not just differently worded. "bullets" = markdown bullet list, "numbered" = markdown numbered list, "steps" = numbered sequential actions, "paragraph" = flowing prose, no lists. Leave unset for instructions to control shape in free text instead. Valid values: ${SKILL_FORMATS.join(', ')}.`),
         verifyCode: z.boolean().optional().describe('Optional override for VERIFIED CODE EXECUTION on turns this skill governs (the app runs the generated code against extracted test cases in a local sandbox and offers a one-shot auto-correction on failure). true forces verification ON for this skill even if the app-wide setting is off; false forces it OFF even if the app-wide setting is on. Leave unset to just defer to the app-wide setting (Settings > codeVerificationEnabled) — most skills should leave this unset; only set it when THIS specific skill needs to diverge from the global default, e.g. a coding-interview skill that must always verify, or a whiteboard/pseudocode skill that should never try to execute.'),
         sections: z.array(z.string().min(1)).optional().describe('Optional ORDERED list of required markdown section headings this skill\'s answer MUST use, e.g. ["Overview", "Explain It Simply", "Code", "Complexity"]. Generalizes the built-in coding contract\'s strict Approach/Technique/Code/Dry Run/Complexity/Follow-ups heading structure to ANY skill: each entry becomes a mandatory "## <heading>" in that exact order, injected into the prompt AND checked against the actual generated text afterward (not just hoped for) — a missing or out-of-order heading is logged as a skill_section_violation. Leave unset for free-form prose with no heading structure (the common case — most skills should NOT set this; reserve it for answers that genuinely need a fixed, scannable structure, like a technical walkthrough or a structured report).'),
+        lengthGuidance: z.object({
+            default: z.string().min(1).optional().describe('Target length for a normal first answer to this question type, as a word-count range, e.g. "120-180" or "120-180 words". Checked post-generation against the actual answer (loosely — only an extreme miss is flagged) via skill_length_violation telemetry.'),
+            short: z.string().min(1).optional().describe('Target length ONLY when the question explicitly asks for something brief/quick/short, or is clearly time-boxed, e.g. "20-40 words". Injected as a conditional instruction, not checked post-generation (the app has no reliable local signal for which situation applied to a given turn).'),
+            followUp: z.string().min(1).optional().describe('Target length for a continuation that should add only what is new rather than re-answer from scratch, e.g. "30-60 words". Injected as a conditional instruction, not checked post-generation.'),
+        }).optional().describe('Optional structured answer-LENGTH contract, replacing ad-hoc "FULL VERSION... SHORT VERSION..." prose in `instructions` with one consistently-worded instruction the app renders the same way for every skill. All three keys are optional — set only the situations this skill actually needs to distinguish. Strongly recommended for any skill whose answer length should differ between a first answer, a quick/brief request, and a follow-up.'),
         overwrite: z.boolean().optional().describe('Overwrite an existing skill with the same id. Default false (refuses if one already exists).'),
     },
-    async ({ name, description, instructions, answerTypes, format, verifyCode, sections, overwrite }) => {
+    async ({ name, description, instructions, answerTypes, format, verifyCode, sections, lengthGuidance, overwrite }) => {
         const id = slugify(name);
         if (!id) return { content: [{ type: 'text', text: 'Could not derive a valid id from that name — use letters, numbers, hyphens, or underscores.' }], isError: true };
         if (BUILTIN_SKILL_IDS.has(id)) {
             return { content: [{ type: 'text', text: `"${id}" collides with a built-in skill and cannot be created or overwritten.` }], isError: true };
         }
-        const markdown = buildSkillMarkdown({ name, description, instructions, answerTypes, format, verifyCode, sections });
+        const markdown = buildSkillMarkdown({ name, description, instructions, answerTypes, format, verifyCode, sections, lengthGuidance });
         if (Buffer.byteLength(markdown, 'utf8') > MAX_SKILL_FILE_BYTES) {
             return { content: [{ type: 'text', text: `Skill content is too large (${Buffer.byteLength(markdown, 'utf8')} bytes, max ${MAX_SKILL_FILE_BYTES}).` }], isError: true };
         }

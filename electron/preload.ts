@@ -657,6 +657,11 @@ interface ElectronAPI {
   getCustomProviders: () => Promise<any[]>;
   deleteCustomProvider: (id: string) => Promise<{ success: boolean; error?: string }>;
 
+  // OpenRouter (picker over the live catalog; selections are saved as Custom Providers above)
+  setOpenRouterApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
+  getOpenRouterApiKey: () => Promise<{ key: string; error?: string }>;
+  listOpenRouterModels: () => Promise<{ success: boolean; models: { id: string; name: string; promptPrice: number; contextLength: number }[]; error?: string }>;
+
   // Follow-up Email
   generateFollowupEmail: (input: any) => Promise<string>;
   extractEmailsFromTranscript: (transcript: Array<{ text: string }>) => Promise<string[]>;
@@ -2224,6 +2229,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   saveCustomProvider: (provider: any) => ipcRenderer.invoke('save-custom-provider', provider),
   getCustomProviders: () => ipcRenderer.invoke('get-custom-providers'),
   deleteCustomProvider: (id: string) => ipcRenderer.invoke('delete-custom-provider', id),
+
+  // OpenRouter
+  setOpenRouterApiKey: (apiKey: string) => ipcRenderer.invoke('set-openrouter-api-key', apiKey),
+  getOpenRouterApiKey: () => ipcRenderer.invoke('get-openrouter-api-key'),
+  listOpenRouterModels: () => ipcRenderer.invoke('list-openrouter-models'),
 
   // Follow-up Email
   generateFollowupEmail: (input: any) => ipcRenderer.invoke('generate-followup-email', input),

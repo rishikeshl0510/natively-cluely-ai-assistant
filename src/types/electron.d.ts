@@ -678,6 +678,11 @@ export interface ElectronAPI {
   getCustomProviders: () => Promise<any[]>;
   deleteCustomProvider: (id: string) => Promise<{ success: boolean; error?: string }>;
 
+  // OpenRouter
+  setOpenRouterApiKey: (apiKey: string) => Promise<{ success: boolean; error?: string }>;
+  getOpenRouterApiKey: () => Promise<{ key: string; error?: string }>;
+  listOpenRouterModels: () => Promise<{ success: boolean; models: { id: string; name: string; promptPrice: number; contextLength: number }[]; error?: string }>;
+
   // Follow-up Email
   generateFollowupEmail: (input: any) => Promise<string>;
   extractEmailsFromTranscript: (transcript: Array<{ text: string }>) => Promise<string[]>;

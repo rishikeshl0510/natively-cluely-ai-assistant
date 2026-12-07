@@ -3390,6 +3390,59 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
   });
 
+  // OpenRouter is not a dedicated LLMHelper provider slot: the user picks a
+  // model from OpenRouter's live catalog in Settings, and THAT flow
+  // synthesizes a normal Custom Provider (saveCustomProvider, same path as a
+  // hand-typed cURL) with this key baked into its own curlCommand. So saving
+  // the key here only has to persist it for Settings to reuse when building
+  // the next synthesized provider — no LLMHelper/engine re-init, unlike the
+  // Groq/Gemini keys above which ARE live-wired into the active model.
+  safeHandle('set-openrouter-api-key', async (_, apiKey: string) => {
+    try {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      CredentialsManager.getInstance().setOpenRouterApiKey(apiKey);
+      return { success: true };
+    } catch (error: any) {
+      console.error('Error saving OpenRouter API key:', error);
+      return { success: false, error: error.message };
+    }
+  });
+
+  safeHandle('get-openrouter-api-key', async () => {
+    try {
+      const { CredentialsManager } = require('./services/CredentialsManager');
+      return { key: CredentialsManager.getInstance().getOpenRouterApiKey() || '' };
+    } catch (error: any) {
+      return { key: '', error: error.message };
+    }
+  });
+
+  // Live catalog for the OpenRouter picker in Settings. Public endpoint, no
+  // auth required to LIST models (a key is only needed once the user picks
+  // one and it's baked into that model's own synthesized curlCommand).
+  safeHandle('list-openrouter-models', async () => {
+    try {
+      const axios = require('axios');
+      const resp = await axios.get('https://openrouter.ai/api/v1/models', { timeout: 10_000 });
+      const data = Array.isArray(resp?.data?.data) ? resp.data.data : [];
+      const models = data
+        .map((m: any) => ({
+          id: typeof m?.id === 'string' ? m.id : '',
+          name: typeof m?.name === 'string' ? m.name : (m?.id || ''),
+          promptPrice: Number(m?.pricing?.prompt) || 0,
+          contextLength: Number(m?.context_length) || 0,
+        }))
+        .filter((m: any) => m.id)
+        // Cheapest prompt price first — the closest proxy this endpoint
+        // exposes for "fast/cheap", since it reports no latency metric.
+        .sort((a: any, b: any) => a.promptPrice - b.promptPrice);
+      return { success: true, models };
+    } catch (error: any) {
+      console.error('Error fetching OpenRouter model catalog:', error?.message || error);
+      return { success: false, error: error?.message || 'Failed to fetch OpenRouter models', models: [] };
+    }
+  });
+
   safeHandle('set-openai-api-key', async (_, apiKey: string) => {
     try {
       const { CredentialsManager } = require('./services/CredentialsManager');

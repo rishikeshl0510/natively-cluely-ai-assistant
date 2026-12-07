@@ -5608,9 +5608,9 @@ export class IntelligenceEngine extends EventEmitter {
             // matched/injected skill proved nothing about what the OUTPUT text
             // actually looked like. Pure text check, zero latency, so it runs
             // inline rather than as a background task.
-            if (_matchedSkillForVerification?.format || _matchedSkillForVerification?.sections?.length) {
+            if (_matchedSkillForVerification?.format || _matchedSkillForVerification?.sections?.length || _matchedSkillForVerification?.lengthGuidance) {
                 try {
-                    const { checkSkillFormatCompliance, checkSkillSectionCompliance } = require('./services/skills/formatCompliance') as typeof import('./services/skills/formatCompliance');
+                    const { checkSkillFormatCompliance, checkSkillSectionCompliance, checkSkillLengthCompliance } = require('./services/skills/formatCompliance') as typeof import('./services/skills/formatCompliance');
                     const result = checkSkillFormatCompliance(fullAnswer, _matchedSkillForVerification.format);
                     if (!result.compliant) {
                         console.warn(`[IntelligenceEngine] skill_format_violation: skill=${_matchedSkillForVerification.id} format=${_matchedSkillForVerification.format} reason=${result.reason}`);
@@ -5623,6 +5623,11 @@ export class IntelligenceEngine extends EventEmitter {
                     if (!sectionResult.compliant) {
                         console.warn(`[IntelligenceEngine] skill_section_violation: skill=${_matchedSkillForVerification.id} sections=${_matchedSkillForVerification.sections?.join('|')} reason=${sectionResult.reason}`);
                         trace.mark('skill_section_violation' as any, { skillId: _matchedSkillForVerification.id, sections: _matchedSkillForVerification.sections, reason: sectionResult.reason });
+                    }
+                    const lengthResult = checkSkillLengthCompliance(fullAnswer, _matchedSkillForVerification.lengthGuidance);
+                    if (!lengthResult.compliant) {
+                        console.warn(`[IntelligenceEngine] skill_length_violation: skill=${_matchedSkillForVerification.id} default=${_matchedSkillForVerification.lengthGuidance?.default} reason=${lengthResult.reason}`);
+                        trace.mark('skill_length_violation' as any, { skillId: _matchedSkillForVerification.id, default: _matchedSkillForVerification.lengthGuidance?.default, reason: lengthResult.reason });
                     }
                 } catch (err) {
                     console.warn('[IntelligenceEngine] Skill format/section compliance check failed (non-fatal):', err);

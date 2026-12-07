@@ -104,6 +104,15 @@ export interface StoredCredentials {
     claudeApiKey?: string;
     deepseekApiKey?: string;
     nvidiaNimApiKey?: string;
+    /**
+     * Not a PreferredModelProvider entry: OpenRouter models are added as
+     * synthesized Custom Providers (see saveCustomProvider), one per chosen
+     * model, each with the key baked into its own curlCommand. This field
+     * exists only so Settings can remember the key across sessions for
+     * building the NEXT synthesized provider, without the user re-pasting it
+     * every time they pick another model from the live catalog.
+     */
+    openRouterApiKey?: string;
     /** TypeSafe/Jev judge gate (electron/intelligence/autoAnswer/JevGate.ts) — not an answer-generation provider, so it's not in PreferredModelProvider. */
     jevApiKey?: string;
     litellmApiKey?: string;
@@ -793,6 +802,10 @@ export class CredentialsManager {
         return this.storedOrEnv(this.credentials.groqApiKey, 'GROQ_API_KEY');
     }
 
+    public getOpenRouterApiKey(): string | undefined {
+        return this.storedOrEnv(this.credentials.openRouterApiKey, 'OPENROUTER_API_KEY');
+    }
+
     public getOpenaiApiKey(): string | undefined {
         return this.storedOrEnv(this.credentials.openaiApiKey, 'OPENAI_API_KEY');
     }
@@ -1211,6 +1224,14 @@ export class CredentialsManager {
         this.credentials.groqApiKey = trimmed || undefined;
         this.saveCredentials();
         console.log('[CredentialsManager] Groq API Key updated');
+    }
+
+    public setOpenRouterApiKey(key: string): void {
+        if (this.refuseWriteWhileDegraded('set openrouter api key')) return;
+        const trimmed = (key || '').trim();
+        this.credentials.openRouterApiKey = trimmed || undefined;
+        this.saveCredentials();
+        console.log('[CredentialsManager] OpenRouter API Key updated');
     }
 
     public setJevApiKey(key: string): void {
