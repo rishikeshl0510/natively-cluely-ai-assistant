@@ -29,7 +29,14 @@ permissions:
 
 jobs:
   build-macos-unsigned:
-    runs-on: macos-14 # Apple Silicon runner; builds both arches via NATIVELY_BUILD_ALL_MAC_ARCHES
+    # Intel runner (2026-12-07): macos-14's Apple Silicon hosted runner
+    # ("macos-14-arm64-us-default") started failing dispatch with "The
+    # configuration ... is not supported" — GitHub gates ARM64 macOS
+    # runners behind an account spending limit >$0, unlike Intel macOS
+    # minutes which stay free on public repos. Builds both arches either
+    # way via NATIVELY_BUILD_ALL_MAC_ARCHES cross-compiling through Rust/
+    # napi, so the host arch here doesn't change what ships.
+    runs-on: macos-13
     timeout-minutes: 60
     steps:
       - name: Checkout
